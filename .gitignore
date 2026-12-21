@@ -1,0 +1,17 @@
+__pycache__/
+*.py[cod]
+build/
+build_diagnostic/
+dist/
+dist_diagnostic/
+installer/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.log
+*.log.*
+ui_settings.json
+stage_files/
+.venv/
+venv/

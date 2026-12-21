@@ -1,0 +1,144 @@
+name: Build and Release SmartWork Windows
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: '릴리스 노트 (비워두면 RELEASE_NOTES.md 사용)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    env:
+      TARGET_REPO: AARONYU-dot/SmartWork-releases
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: 'requirements-build.txt'
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-build.txt
+
+      - name: Run unit tests
+        run: python -m unittest discover -s . -p "test_*.py" -v
+
+      - name: Read APP_VERSION and release notes
+        id: meta
+        shell: pwsh
+        run: |
+          $content = Get-Content -Raw -Encoding UTF8 smartwork_pyside6.py
+          if ($content -notmatch '(?m)^APP_VERSION\s*=\s*"([^"]+)"') {
+            throw "smartwork_pyside6.py에서 APP_VERSION을 찾지 못했습니다."
+          }
+          $ver = $Matches[1].Trim()
+          $tag = "v$ver"
+          if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME -ne $tag) {
+            throw "Git 태그($($env:GITHUB_REF_NAME))와 APP_VERSION($ver)이 일치하지 않습니다."
+          }
+          $notes = "${{ github.event.inputs.notes }}".Trim()
+          if (-not $notes -and (Test-Path "RELEASE_NOTES.md")) {
+            $notes = (Get-Content -Raw -Encoding UTF8 RELEASE_NOTES.md).Trim()
+          }
+          if (-not $notes) {
+            $notes = "SmartWork $ver"
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          $notes | Out-File -FilePath "release_notes_resolved.txt" -Encoding utf8
+
+      - name: Ensure Inno Setup 6 with Korean language file
+        id: inno
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            throw "ISCC.exe를 찾지 못했습니다."
+          }
+          $langDir = Join-Path (Split-Path $iscc) "Languages"
+          $koreanIsl = Join-Path $langDir "Korean.isl"
+          if (-not (Test-Path $koreanIsl)) {
+            Write-Host "Korean.isl not bundled, downloading official Inno Setup Korean.isl..."
+            Invoke-WebRequest -Uri "https://raw.githubusercontent.com/jrsoftware/issrc/main/Files/Languages/Korean.isl" -OutFile $koreanIsl
+          }
+          "iscc=$iscc" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Windows executable (PyInstaller)
+        run: python -m PyInstaller SmartWork.spec --noconfirm --clean
+
+      - name: Build Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          & "${{ steps.inno.outputs.iscc }}" "/DMyVersion=$ver" "SmartWork.iss"
+          if (-not (Test-Path "installer\SmartWork_Setup.exe")) {
+            throw "installer\SmartWork_Setup.exe 생성 실패"
+          }
+          Move-Item -Force "installer\SmartWork_Setup.exe" "installer\SmartWork_Setup_$ver.exe"
+
+      - name: Generate version.json
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $installer = "installer\SmartWork_Setup_$ver.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash.ToLower()
+          $notes = (Get-Content -Raw -Encoding UTF8 release_notes_resolved.txt).Trim()
+          $info = [ordered]@{
+            version = $ver
+            url     = "https://github.com/$($env:TARGET_REPO)/releases/download/$tag/SmartWork_Setup_$ver.exe"
+            sha256  = $hash
+            notes   = $notes
+          }
+          $json = $info | ConvertTo-Json -Depth 4
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "installer\version.json"), $json, (New-Object System.Text.UTF8Encoding($false)))
+          Write-Host "Generated version.json:"
+          Get-Content installer\version.json
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_REPO_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          $ver = "${{ steps.meta.outputs.version }}"
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $installer = "installer\SmartWork_Setup_$ver.exe"
+          $versionJson = "installer\version.json"
+          $exists = $false
+          try {
+            gh release view $tag --repo $env:TARGET_REPO *> $null
+            if ($LASTEXITCODE -eq 0) { $exists = $true }
+          } catch {}
+          if ($exists) {
+            gh release upload $tag $installer $versionJson --repo $env:TARGET_REPO --clobber
+            gh release edit $tag --repo $env:TARGET_REPO --title "SmartWork $ver" --notes-file release_notes_resolved.txt --latest
+          } else {
+            gh release create $tag $installer $versionJson --repo $env:TARGET_REPO --title "SmartWork $ver" --notes-file release_notes_resolved.txt --latest
+          }
