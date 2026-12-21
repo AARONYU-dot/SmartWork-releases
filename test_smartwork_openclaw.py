@@ -238,6 +238,54 @@ class OpenClawTests(unittest.TestCase):
         self.assertEqual(sw_release.bump_patch_version("1.4.4"), "1.4.5")
         self.assertEqual(sw_release.bump_patch_version("1.4.9"), "1.4.10")
 
+    def test_responsive_layout_helpers(self):
+        # 1360px 기본 창: AI 닫힘(가용 ~1068px) → 가로, AI 열림(가용 ~724px) → 세로(달력 아래 상세)
+        self.assertFalse(oc.choose_calendar_vertical(1068, current_vertical=False))
+        self.assertTrue(oc.choose_calendar_vertical(724, current_vertical=False))
+        # 히스테리시스 구간(860~899px): 현재 상태 유지해 깜빡임 방지
+        self.assertTrue(oc.choose_calendar_vertical(880, current_vertical=True))
+        self.assertFalse(oc.choose_calendar_vertical(880, current_vertical=False))
+        # 대형/최대화 창(1920px) + AI 열림(가용 ~1284px) → 가로 유지
+        self.assertFalse(oc.choose_calendar_vertical(1284, current_vertical=True))
+
+        # 칸 메트릭: 세로 배치에서는 컴팩트 모드 활성화
+        m_vert_5 = oc.compute_calendar_cell_metrics(5, True)
+        m_vert_6 = oc.compute_calendar_cell_metrics(6, True)
+        m_horiz_5 = oc.compute_calendar_cell_metrics(5, False)
+        self.assertTrue(m_vert_5["compact"])
+        self.assertTrue(m_vert_6["compact"])
+        self.assertLess(m_vert_6["min_height"], m_horiz_5["min_height"])
+        self.assertFalse(m_horiz_5["compact"])
+        self.assertEqual(m_horiz_5["max_chips"], 3)
+
+        # 드로어 너비 제한
+        self.assertEqual(oc.choose_drawer_width(1124, 360), 360)
+        self.assertEqual(oc.choose_drawer_width(844, 480), 354)
+        self.assertEqual(oc.choose_drawer_width(700, 200), 320)
+
+        # 상단 헤더 3단계 반응형 (1360px 기본 창 AI 닫힘 ~1124px -> wide, AI 열림 ~759px -> compact, 좁은 창 -> tight)
+        self.assertEqual(oc.choose_header_mode(1124, "wide"), "wide")
+        self.assertEqual(oc.choose_header_mode(759, "wide"), "compact")
+        self.assertEqual(oc.choose_header_mode(895, "compact"), "compact")  # 히스테리시스 유지
+        self.assertEqual(oc.choose_header_mode(920, "compact"), "wide")
+        self.assertEqual(oc.choose_header_mode(600, "compact"), "tight")
+        self.assertEqual(oc.choose_header_mode(645, "tight"), "tight")      # 히스테리시스 유지
+        self.assertEqual(oc.choose_header_mode(670, "tight"), "compact")
+
+        # 오늘의 업무(대시보드) 진행률 패널 세로 전환
+        self.assertFalse(oc.choose_dashboard_stacked(1068, False))
+        self.assertTrue(oc.choose_dashboard_stacked(723, False))
+        self.assertTrue(oc.choose_dashboard_stacked(880, True))
+        self.assertFalse(oc.choose_dashboard_stacked(880, False))
+        self.assertFalse(oc.choose_dashboard_stacked(1284, True))
+
+        # 단계별 업무 / 반복 업무 / 검색 / 동기화 카드 컴팩트 전환
+        self.assertTrue(oc.choose_card_compact(723, threshold=860, current_compact=False))
+        self.assertFalse(oc.choose_card_compact(1068, threshold=860, current_compact=True))
+        self.assertTrue(oc.choose_card_compact(875, threshold=860, hysteresis=30, current_compact=True))
+        self.assertFalse(oc.choose_card_compact(723, threshold=640, current_compact=False))
+        self.assertTrue(oc.choose_card_compact(590, threshold=640, current_compact=False))
+
 
 if __name__ == "__main__":
     unittest.main()

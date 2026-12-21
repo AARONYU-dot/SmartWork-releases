@@ -25,14 +25,14 @@ from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QParallelAnimationG
 from PySide6.QtNetwork import QLocalServer, QLocalSocket, QAbstractSocket
 from PySide6.QtGui import QPainterPath, QPen, QAction, QIcon, QPixmap, QPainter, QColor, QFont, QImage, QRegion, QFontMetrics, QCursor, QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout,
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QBoxLayout, QFormLayout,
     QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QCheckBox,
     QSpinBox, QTableWidget, QTableWidgetItem, QMessageBox, QFileDialog, QGroupBox,
     QHeaderView, QSystemTrayIcon, QMenu, QAbstractItemView, QDateEdit,
     QFrame, QScrollArea, QGridLayout, QProgressBar, QStyledItemDelegate, QAbstractItemDelegate, QDialog,
     QStackedWidget, QButtonGroup, QStyle, QStyleOptionViewItem, QSizePolicy, QScrollBar,
     QListWidget, QListWidgetItem, QInputDialog, QAbstractSpinBox, QAbstractButton,
-    QColorDialog, QGraphicsDropShadowEffect, QDialogButtonBox, QTabWidget
+    QColorDialog, QGraphicsDropShadowEffect, QDialogButtonBox, QTabWidget, QSplitter
 )
 
 try:
@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.4"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.5"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -3100,7 +3100,7 @@ class RecurringCard(QFrame):
     """반복 업무 한 줄 카드(웹과 같은 모양): 제목 / 일정 요약 / 분류·상세 + 사용 스위치 + ⋯ 메뉴."""
 
     def __init__(self, key, title, info, sub, enabled, on_toggle, on_open, menu_actions,
-                 tooltip="", occ_state=None, holiday_state=None, parent=None):
+                 tooltip="", occ_state=None, holiday_state=None, compact=False, parent=None):
         super().__init__(parent)
         self.key = key
         self.on_open = on_open
@@ -3108,9 +3108,6 @@ class RecurringCard(QFrame):
         self.setAttribute(Qt.WA_StyledBackground, True)
         if tooltip:
             self.setToolTip(tooltip)
-        row = QHBoxLayout(self)
-        row.setContentsMargins(14, 12, 14, 12)
-        row.setSpacing(12)
 
         text_box = QVBoxLayout()
         text_box.setSpacing(2)
@@ -3127,15 +3124,21 @@ class RecurringCard(QFrame):
                 label.setObjectName("rowSub")
                 label.setToolTip(text)
                 text_box.addWidget(label)
-        row.addLayout(text_box, 1)
+
+        controls = QHBoxLayout()
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(8 if compact else 10)
+        if compact:
+            controls.addStretch(1)
 
         button_base = ("QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {border}; border-radius: 8px;"
-                       " padding: 4px 10px; font-weight: 700; font-size: 9pt; }}"
+                       " padding: 4px 9px; font-weight: 700; font-size: 9pt; }}"
                        "QPushButton:hover {{ background: {hover}; border-color: {hover_border}; color: #ffffff; }}")
         if occ_state is not None:   # (완료 여부, 회차 날짜 글자, 실행할 함수(새 완료 여부))
             occ_done, occ_day, occ_callback = occ_state
             occ_btn = QPushButton("✔ 이번 회차 완료" if occ_done else "○ 이번 회차 완료")
             occ_btn.setCursor(Qt.PointingHandCursor)
+            occ_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             occ_btn.setFixedHeight(30)
             if occ_done:
                 occ_btn.setStyleSheet(button_base.format(bg="#287D4B", fg="#ffffff", border="#287D4B",
@@ -3146,11 +3149,12 @@ class RecurringCard(QFrame):
                                                          hover="#3a3a3a", hover_border="#F5C542"))
                 occ_btn.setToolTip(f"{occ_day} 회차만 완료 처리 (다음 주기엔 알림이 다시 울림)")
             occ_btn.clicked.connect(lambda: occ_callback(not occ_done))
-            row.addWidget(occ_btn, 0, Qt.AlignVCenter)
+            controls.addWidget(occ_btn, 0, Qt.AlignVCenter)
         if holiday_state is not None:   # (켜짐 여부, 실행할 함수(새 켜짐 여부))
             holiday_on, holiday_callback = holiday_state
             holiday_btn = QPushButton("휴일 알림 ON" if holiday_on else "휴일 알림 OFF")
             holiday_btn.setCursor(Qt.PointingHandCursor)
+            holiday_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             holiday_btn.setFixedHeight(30)
             if holiday_on:
                 holiday_btn.setStyleSheet(button_base.format(bg="#2F6FB5", fg="#ffffff", border="#2F6FB5",
@@ -3161,13 +3165,26 @@ class RecurringCard(QFrame):
                                                              hover="#5a5a5a", hover_border="#6a6a6a"))
                 holiday_btn.setToolTip("주말·공휴일이면 직전 평일로 앞당겨 알림 (클릭하면 휴일 당일에도 알림)")
             holiday_btn.clicked.connect(lambda: holiday_callback(not holiday_on))
-            row.addWidget(holiday_btn, 0, Qt.AlignVCenter)
+            controls.addWidget(holiday_btn, 0, Qt.AlignVCenter)
 
         switch = ToggleSwitch(enabled)
         switch.setToolTip("알림 사용 중 (클릭하면 중지)" if enabled else "알림 중지됨 (클릭하면 사용)")
         switch.clicked.connect(lambda: on_toggle(key, switch.isChecked()))
-        row.addWidget(switch, 0, Qt.AlignVCenter)
-        row.addWidget(make_more_button(menu_actions), 0, Qt.AlignVCenter)
+        controls.addWidget(switch, 0, Qt.AlignVCenter)
+        controls.addWidget(make_more_button(menu_actions), 0, Qt.AlignVCenter)
+
+        if compact:
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(14, 11, 14, 11)
+            outer.setSpacing(8)
+            outer.addLayout(text_box)
+            outer.addLayout(controls)
+        else:
+            row = QHBoxLayout(self)
+            row.setContentsMargins(14, 12, 14, 12)
+            row.setSpacing(12)
+            row.addLayout(text_box, 1)
+            row.addLayout(controls)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton and self.on_open is not None:
@@ -3261,13 +3278,18 @@ class StatCard(QFrame):
         self.setObjectName("statCard")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setMinimumHeight(122)
+        self.setMinimumWidth(0)
         self.accent = accent
+        self._compact = False
         outer = QVBoxLayout(self)
         outer.setContentsMargins(18, 14, 18, 14)
         outer.setSpacing(4)
+        self._outer = outer
         top = QHBoxLayout()
-        self.title_label = QLabel(title)
+        top.setSpacing(6)
+        self.title_label = ElideLabel(title)
         self.title_label.setObjectName("statTitle")
+        self.title_label.setToolTip(title)
         top.addWidget(self.title_label, 1)
         badge = QLabel(glyph)
         badge.setAlignment(Qt.AlignCenter)
@@ -3276,23 +3298,55 @@ class StatCard(QFrame):
             f"background: {rgba(accent, 40)}; color: {accent}; "
             "border-radius: 15px; font-weight: 800;"
         )
+        self._badge = badge
         top.addWidget(badge)
         outer.addLayout(top)
         self.value_label = QLabel("0")
         self.value_label.setObjectName("statValue")
         outer.addWidget(self.value_label)
         outer.addStretch(1)
-        self.foot_label = QLabel("")
+        self.foot_label = ElideLabel("")
         self.foot_label.setObjectName("statFoot")
         self.foot_label.setStyleSheet(f"color: {accent}; font-size: 9pt; font-weight: 600;")
         outer.addWidget(self.foot_label)
 
+    def set_compact(self, compact):
+        compact = bool(compact)
+        if compact == self._compact:
+            return
+        self._compact = compact
+        if compact:
+            self.setMinimumHeight(94)
+            self._outer.setContentsMargins(13, 10, 13, 10)
+            self._outer.setSpacing(2)
+            self._badge.setFixedSize(24, 24)
+            self._badge.setStyleSheet(
+                f"background: {rgba(self.accent, 40)}; color: {self.accent}; "
+                "border-radius: 12px; font-weight: 800; font-size: 8.5pt;"
+            )
+            self.foot_label.setStyleSheet(f"color: {self.accent}; font-size: 8.5pt; font-weight: 600;")
+        else:
+            self.setMinimumHeight(122)
+            self._outer.setContentsMargins(18, 14, 18, 14)
+            self._outer.setSpacing(4)
+            self._badge.setFixedSize(30, 30)
+            self._badge.setStyleSheet(
+                f"background: {rgba(self.accent, 40)}; color: {self.accent}; "
+                "border-radius: 15px; font-weight: 800;"
+            )
+            self.foot_label.setStyleSheet(f"color: {self.accent}; font-size: 9pt; font-weight: 600;")
+        self.value_label.setProperty("compact", "true" if compact else "false")
+        self.value_label.style().unpolish(self.value_label)
+        self.value_label.style().polish(self.value_label)
+
     def set_title(self, title):
         self.title_label.setText(title)
+        self.title_label.setToolTip(title)
 
     def set_values(self, value, foot):
         self.value_label.setText(value)
         self.foot_label.setText(foot)
+        self.foot_label.setToolTip(foot)
 
 
 class RingProgress(QWidget):
@@ -3305,6 +3359,12 @@ class RingProgress(QWidget):
         self.main_text = "0%"
         self.sub_text = ""
 
+    def set_ring_size(self, size):
+        size = max(72, int(size))
+        if self.width() != size or self.height() != size:
+            self.setFixedSize(size, size)
+            self.update()
+
     def set_progress(self, percent, main_text, sub_text):
         self.percent = max(0, min(100, percent))
         self.main_text = main_text
@@ -3314,7 +3374,9 @@ class RingProgress(QWidget):
     def paintEvent(self, event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        thickness = 13
+        dim = min(self.width(), self.height())
+        scale = dim / 150.0
+        thickness = max(7, round(13 * scale))
         rect = QRectF(thickness, thickness, self.width() - 2 * thickness, self.height() - 2 * thickness)
         pen = QPen(QColor("#3a3a3a"), thickness)
         pen.setCapStyle(Qt.RoundCap)
@@ -3326,12 +3388,18 @@ class RingProgress(QWidget):
             painter.setPen(pen)
             painter.drawArc(rect, 90 * 16, -int(360 * 16 * self.percent / 100))
         painter.setPen(QColor("#ffffff"))
-        big = QFont("Malgun Gothic", 20, QFont.Bold)
+        big_pt = max(11, round(20 * scale))
+        sub_pt = max(7, round(9 * scale))
+        big = QFont("Malgun Gothic", big_pt, QFont.Bold)
         painter.setFont(big)
-        painter.drawText(QRectF(0, self.height() / 2 - 28, self.width(), 34), Qt.AlignCenter, self.main_text)
+        main_h = max(18, round(34 * scale))
+        sub_h = max(14, round(22 * scale))
+        painter.drawText(QRectF(0, self.height() / 2 - main_h * 0.82, self.width(), main_h),
+                         Qt.AlignCenter, self.main_text)
         painter.setPen(QColor("#9a9a9a"))
-        painter.setFont(QFont("Malgun Gothic", 9))
-        painter.drawText(QRectF(0, self.height() / 2 + 8, self.width(), 22), Qt.AlignCenter, self.sub_text)
+        painter.setFont(QFont("Malgun Gothic", sub_pt))
+        painter.drawText(QRectF(0, self.height() / 2 + round(6 * scale), self.width(), sub_h),
+                         Qt.AlignCenter, self.sub_text)
         painter.end()
 
 
@@ -3367,10 +3435,14 @@ QLabel#credit { color: #5f5f5f; font-size: 8pt; }
 /* ---------- 본문 ---------- */
 QFrame#content { background: #222222; }
 QLabel#pageTitle { font-size: 20pt; font-weight: 800; color: #ffffff; }
+QLabel#pageTitle[headerMode="compact"] { font-size: 16pt; }
+QLabel#pageTitle[headerMode="tight"] { font-size: 14pt; }
 QLabel#datePill, QPushButton#datePill {
     background: #2c2c2c; border: 1px solid #3d3d3d; border-radius: 10px;
     padding: 8px 14px; font-weight: 700;
 }
+QPushButton#datePill[headerMode="compact"] { padding: 7px 10px; font-size: 9pt; }
+QPushButton#datePill[headerMode="tight"] { padding: 6px 8px; font-size: 8.5pt; }
 QPushButton#datePill:hover { background: #363636; border-color: #555555; }
 QPushButton#datePill:pressed { background: #242424; }
 QFrame#divider { background: #333333; border: none; }
@@ -3382,11 +3454,12 @@ QLabel#panelTitle { font-size: 12pt; font-weight: 800; color: #ffffff; }
 QLabel#panelSub { color: #9a9a9a; font-size: 9pt; }
 QLabel#statTitle { color: #9a9a9a; font-size: 9pt; font-weight: 600; }
 QLabel#statValue { font-size: 24pt; font-weight: 800; color: #ffffff; }
+QLabel#statValue[compact="true"] { font-size: 19pt; }
 
 QFrame#segment { background: #222222; border: 1px solid #3a3a3a; border-radius: 10px; }
 QPushButton#segBtn {
     background: transparent; color: #9a9a9a; border: none; border-radius: 7px;
-    padding: 6px 14px; font-weight: 700;
+    padding: 5px 11px; font-weight: 700;
 }
 QPushButton#segBtn:hover { color: #ffffff; }
 QPushButton#segBtn:checked { background: #3a3a3a; color: #ffffff; }
@@ -3437,18 +3510,45 @@ QPushButton:disabled { color: #8a8a8a; background: #333333; border-color: #33333
 QPushButton#primary {
     background: #F5C542; color: #1a1a1a; border: none; padding: 9px 18px; font-weight: 800;
 }
+QPushButton#primary[headerMode="compact"] { padding: 7px 12px; font-size: 9.5pt; }
+QPushButton#primary[headerMode="tight"] { padding: 6px 10px; font-size: 9pt; }
 QPushButton#primary:hover { background: #ffd35c; }
 QPushButton#primary:pressed { background: #d9ab32; }
+QPushButton#headerRefreshBtn[headerMode="compact"] { padding: 7px 10px; }
+QPushButton#headerRefreshBtn[headerMode="tight"] { padding: 6px 9px; }
 QPushButton#aiToggleBtn {
     background: #2c2c2c; color: #F5C542; border: 1px solid #4a4024;
     border-radius: 8px; padding: 8px 14px; font-weight: 800;
 }
+QPushButton#aiToggleBtn[headerMode="compact"] { padding: 7px 11px; font-size: 9.5pt; }
+QPushButton#aiToggleBtn[headerMode="tight"] { padding: 6px 9px; font-size: 9pt; }
 QPushButton#aiToggleBtn:hover { background: #383324; border-color: #F5C542; }
 QPushButton#aiToggleBtn:checked {
     background: #F5C542; color: #1a1a1a; border: 1px solid #F5C542;
 }
 QPushButton#danger { background: transparent; color: #ff8a8a; border: 1px solid #6a3a3a; }
 QPushButton#danger:hover { background: #3a2626; border-color: #8a4a4a; }
+QPushButton#calNavBtn {
+    background: #333333; color: #f0f0f0; border: 1px solid #454545;
+    border-radius: 8px; padding: 0px; font-size: 10pt; font-weight: 800;
+}
+QPushButton#calNavBtn:hover { background: #444444; border-color: #5c5c5c; }
+QPushButton#calNavBtn:pressed { background: #2b2b2b; }
+QPushButton#calTodayBtn {
+    background: #333333; color: #f0f0f0; border: 1px solid #454545;
+    border-radius: 8px; padding: 0px 12px; font-size: 9.5pt; font-weight: 700;
+}
+QPushButton#calTodayBtn:hover { background: #444444; border-color: #5c5c5c; }
+QPushButton#calTodayBtn:pressed { background: #2b2b2b; }
+QPushButton#calToggleBtn {
+    background: #323232; color: #dcdcdc; border: 1px solid #454545;
+    border-radius: 7px; padding: 3px 10px; font-size: 8.5pt; font-weight: 700;
+}
+QPushButton#calToggleBtn:hover { background: #3d3724; border-color: #F5C542; color: #F5C542; }
+QSplitter::handle { background: transparent; }
+QSplitter::handle:horizontal { width: 5px; background: #262626; }
+QSplitter::handle:vertical { height: 6px; background: #262626; border-radius: 3px; }
+QSplitter::handle:hover { background: #F5C542; }
 
 QGroupBox {
     background: #2a2a2a; border: 1px solid #343434; border-radius: 14px;
@@ -3815,9 +3915,13 @@ class ElideLabel(QLabel):
 
     def __init__(self, text="", parent=None):
         super().__init__(parent)
-        self._full = text
+        self._full = str(text or "")
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.setMinimumWidth(0)
+        self._apply()
+
+    def setText(self, text):
+        self._full = str(text or "")
         self._apply()
 
     def resizeEvent(self, event):
@@ -3825,14 +3929,16 @@ class ElideLabel(QLabel):
         self._apply()
 
     def _apply(self):
-        width = max(10, self.width() - 12)
+        cw = self.contentsRect().width()
+        width = max(10, (cw if cw > 0 else self.width()) - 4)
         super().setText(self.fontMetrics().elidedText(self._full, Qt.ElideRight, width))
 
 
 class CalendarDayCell(QFrame):
     """달력의 하루 칸: 날짜 숫자, 공휴일 이름, 그날의 알림 업무명(시간 제외, 최대 3개)을 보여줍니다."""
     def __init__(self, day, in_month, entries, is_today, is_selected, holiday, on_select,
-                 max_chips=3, parent=None, on_open=None, lanes=0, hidden_spans=0):
+                 max_chips=3, parent=None, on_open=None, lanes=0, hidden_spans=0,
+                 min_height=70, chip_h=CAL_CHIP_H, compact=False):
         super().__init__(parent)
         self.day = day
         self.lane_widgets = []  # 기간 업무 띠가 놓일 자리(오버레이가 이 위치를 보고 그림)
@@ -3842,7 +3948,7 @@ class CalendarDayCell(QFrame):
         self.setObjectName("calCell")
         self.setAttribute(Qt.WA_StyledBackground, True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setMinimumHeight(70)
+        self.setMinimumHeight(min_height)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         bg = "#2a2a2a" if in_month else "#232323"
         if is_selected:
@@ -3852,8 +3958,12 @@ class CalendarDayCell(QFrame):
         self.setStyleSheet(f"QFrame#calCell {{ background: {bg}; border: {border}; border-radius: 8px; }}")
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(6, 5, 6, 4)
-        lay.setSpacing(2)
+        if compact:
+            lay.setContentsMargins(5, 3, 5, 3)
+            lay.setSpacing(1)
+        else:
+            lay.setContentsMargins(6, 5, 6, 4)
+            lay.setSpacing(2)
 
         off_day = day.weekday() >= 5 or bool(holiday)
         if day.weekday() == 5 and not holiday:
@@ -3865,12 +3975,17 @@ class CalendarDayCell(QFrame):
         if not in_month:
             num_color = "#6a6a6a"
 
+        regular = [e for e in entries if not e.get("span")]
+        slots = max(0, self.max_chips - lanes)
+        extra = len(regular) - slots + hidden_spans
+
         top = QHBoxLayout()
-        top.setSpacing(6)
+        top.setSpacing(4 if compact else 6)
         number = QLabel(str(day.day))
         if is_today:
-            number.setStyleSheet("background: #F5C542; color: #1a1a1a; border-radius: 9px; "
-                                 "padding: 1px 7px; font-weight: 800;")
+            pad = "0px 6px" if compact else "1px 7px"
+            number.setStyleSheet(f"background: #F5C542; color: #1a1a1a; border-radius: 8px; "
+                                 f"padding: {pad}; font-weight: 800;")
         else:
             number.setStyleSheet(f"background: transparent; color: {num_color}; font-weight: 700;")
         top.addWidget(number)
@@ -3880,30 +3995,34 @@ class CalendarDayCell(QFrame):
             top.addWidget(h_label, 1)
         else:
             top.addStretch(1)
+        if compact and extra > 0:
+            more_badge = QLabel(f"+{extra}")
+            more_badge.setStyleSheet(
+                "background: #353535; color: #cfcfcf; border-radius: 6px; "
+                "padding: 0px 5px; font-size: 7.5pt; font-weight: 700;")
+            top.addWidget(more_badge)
         lay.addLayout(top)
 
         for _lane in range(lanes):   # 기간 업무 띠 자리 (비어 있어도 높이를 맞춰 줄이 이어지게 함)
             slot = QWidget()
-            slot.setFixedHeight(CAL_CHIP_H)
+            slot.setFixedHeight(chip_h)
             slot.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             slot.setStyleSheet("background: transparent;")
             lay.addWidget(slot)
             self.lane_widgets.append(slot)
 
-        regular = [e for e in entries if not e.get("span")]
-        slots = max(0, self.max_chips - lanes)
+        chip_pad = "0px 4px" if compact else "1px 4px"
         for e in regular[:slots]:
             color = CAL_COLORS[e["state"]]
             suffix = f" ×{e['count']}" if e["count"] > 1 else ""
             chip = ElideLabel(f"{e['title']}{suffix}")
             alpha = 0.10 if e["state"] == "done" else 0.20
-            chip.setFixedHeight(CAL_CHIP_H)
+            chip.setFixedHeight(chip_h)
             chip.setStyleSheet(
                 f"background: {rgba(color, alpha)}; color: {color}; border-radius: 4px; "
-                "padding: 1px 4px; font-size: 8pt; font-weight: 600;")
+                f"padding: {chip_pad}; font-size: 8pt; font-weight: 600;")
             lay.addWidget(chip)
-        extra = len(regular) - slots + hidden_spans
-        if extra > 0:
+        if not compact and extra > 0:
             more = QLabel(f"+{extra}건 더")
             more.setStyleSheet("background: transparent; color: #9a9a9a; font-size: 8pt;")
             lay.addWidget(more)
@@ -6044,7 +6163,7 @@ class StageTaskDialog(QDialog):
 class StageTaskCard(QFrame):
     """'단계별 업무' 목록의 카드: 업무 정보 / 단계 진행률 / 알림창 열기·수정·삭제·전체 완료."""
 
-    def __init__(self, row, on_toast, on_edit, on_delete, on_done, parent=None):
+    def __init__(self, row, on_toast, on_edit, on_delete, on_done, compact=False, parent=None):
         super().__init__(parent)
         self.setObjectName("taskRow")
         self.setAttribute(Qt.WA_StyledBackground, True)
@@ -6053,13 +6172,12 @@ class StageTaskCard(QFrame):
         pct = int(done * 100 / total) if total else 0
         all_done = bool(row["task_completed"])
         tid = str(row["id"])
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(14)
 
         left = QVBoxLayout()
+        left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(3)
         title = QLabel(("✓ " if all_done else "") + str(row["title"]))
+        title.setMinimumWidth(0)
         title.setWordWrap(True)
         title.setStyleSheet(f"font-size: 11pt; font-weight: 700; color: {'#8fbf9f' if all_done else '#ffffff'}; background: transparent;")
         left.addWidget(title)
@@ -6071,33 +6189,65 @@ class StageTaskCard(QFrame):
             parts.append(str(row["category"]))
         parts.append(period)
         parts.append(f"알림 {row['due_time']}" if row["notify_enabled"] else "알림 꺼짐")
-        meta = QLabel(" · ".join(parts))
+        meta_text = " · ".join(parts)
+        meta = ElideLabel(meta_text)
+        meta.setToolTip(meta_text)
         meta.setStyleSheet("font-size: 9pt; color: #9a9a9a; background: transparent;")
         left.addWidget(meta)
-        lay.addLayout(left, 1)
 
         bar = QProgressBar()
         bar.setRange(0, max(total, 1))
         bar.setValue(done)
         bar.setFormat(f"단계 {pct}% ({done}/{total})")
         bar.setAlignment(Qt.AlignCenter)
-        bar.setFixedSize(200, 20)
-        lay.addWidget(bar)
+        bar.setFixedSize(156 if compact else 172, 20)
 
+        btn_style = "QPushButton { padding: 5px 11px; font-size: 9pt; }" if compact else "QPushButton { padding: 6px 12px; font-size: 9.5pt; }"
+        action_btns = []
         for text, cb, tip in (
                 ("알림창 열기", on_toast, "단계 알림창을 띄워 단계별로 확인·완료합니다."),
                 ("수정", on_edit, ""), ("삭제", on_delete, "")):
             b = QPushButton(text)
             b.setCursor(Qt.PointingHandCursor)
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            b.setStyleSheet(btn_style)
             if tip:
                 b.setToolTip(tip)
             b.clicked.connect(lambda _=False, f=cb: f(tid))
-            lay.addWidget(b)
+            action_btns.append(b)
         done_btn = QPushButton("전체 완료 취소" if all_done else "업무 전체 완료")
         done_btn.setCursor(Qt.PointingHandCursor)
+        done_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        done_btn.setStyleSheet(btn_style)
         done_btn.setToolTip("단계 완료와 별도로 업무 전체를 완료 처리합니다. 완료하면 알림이 멈춥니다.")
         done_btn.clicked.connect(lambda _=False: on_done(tid, not all_done))
-        lay.addWidget(done_btn)
+        action_btns.append(done_btn)
+
+        if compact:
+            outer = QVBoxLayout(self)
+            outer.setContentsMargins(14, 11, 14, 11)
+            outer.setSpacing(8)
+            top = QHBoxLayout()
+            top.setContentsMargins(0, 0, 0, 0)
+            top.setSpacing(10)
+            top.addLayout(left, 1)
+            top.addWidget(bar, 0, Qt.AlignVCenter)
+            outer.addLayout(top)
+            bottom = QHBoxLayout()
+            bottom.setContentsMargins(0, 0, 0, 0)
+            bottom.setSpacing(7)
+            bottom.addStretch(1)
+            for b in action_btns:
+                bottom.addWidget(b)
+            outer.addLayout(bottom)
+        else:
+            lay = QHBoxLayout(self)
+            lay.setContentsMargins(14, 12, 14, 12)
+            lay.setSpacing(10)
+            lay.addLayout(left, 1)
+            lay.addWidget(bar)
+            for b in action_btns:
+                lay.addWidget(b)
 
 
 class SmartWorkManager(QMainWindow):
@@ -6247,27 +6397,39 @@ class SmartWorkManager(QMainWindow):
 
         content = QFrame()
         content.setObjectName("content")
+        self._content_frame = content
         body = QVBoxLayout(content)
         body.setContentsMargins(28, 22, 28, 22)
         body.setSpacing(16)
+        self._content_layout = body
+        self._openclaw_drawer_width = 360
+        self._header_mode = "wide"
 
         header = QHBoxLayout()
         header.setSpacing(10)
+        self._header_layout = header
         self.page_title = QLabel(NAV_ITEMS[0][1])
         self.page_title.setObjectName("pageTitle")
+        self.page_title.setSizePolicy(QSizePolicy.Minimum, QSizePolicy.Preferred)
         header.addWidget(self.page_title)
         header.addStretch(1)
         self.today_label = QPushButton()
         self.today_label.setObjectName("datePill")
+        self.today_label.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.today_label.setCursor(Qt.PointingHandCursor)
         self.today_label.setToolTip("날짜를 선택해 해당 날짜의 업무를 엽니다")
         self.today_label.clicked.connect(self._choose_dashboard_date)
         header.addWidget(self.today_label)
         refresh_btn = QPushButton("↻  새로고침")
+        refresh_btn.setObjectName("headerRefreshBtn")
+        refresh_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        refresh_btn.setToolTip("새로고침")
         refresh_btn.clicked.connect(self.refresh_all)
+        self.refresh_btn = refresh_btn
         header.addWidget(refresh_btn)
         self.openclaw_btn = QPushButton("🤖  AI 비서")
         self.openclaw_btn.setObjectName("aiToggleBtn")
+        self.openclaw_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         self.openclaw_btn.setCheckable(True)
         self.openclaw_btn.setCursor(Qt.PointingHandCursor)
         self.openclaw_btn.setToolTip("OpenClaw AI 업무 비서 열기/닫기")
@@ -6275,7 +6437,10 @@ class SmartWorkManager(QMainWindow):
         header.addWidget(self.openclaw_btn)
         add_btn = QPushButton("＋  당일 업무 추가")
         add_btn.setObjectName("primary")
+        add_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        add_btn.setToolTip("당일 업무 추가")
         add_btn.clicked.connect(lambda: (self.go_page(PAGE_DAILY), self.open_daily_dialog()))
+        self.add_header_btn = add_btn
         header.addWidget(add_btn)
         body.addLayout(header)
 
@@ -6328,7 +6493,16 @@ class SmartWorkManager(QMainWindow):
             self.end_check, self.end_date_edit,
             self.time_edit, self.reminder_interval_spin, self.reminder_until_edit,
             self.repeat_reminder_combo, self.enabled_check, self.holiday_check)
-        root.addWidget(content, 1)
+        self._layout_update_timer = QTimer(self)
+        self._layout_update_timer.setSingleShot(True)
+        self._layout_update_timer.setInterval(25)
+        self._layout_update_timer.timeout.connect(self._on_layout_geometry_changed)
+
+        self.main_splitter = QSplitter(Qt.Horizontal)
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setHandleWidth(5)
+        self.main_splitter.addWidget(content)
+        self.main_splitter.setStretchFactor(0, 1)
         self.openclaw_drawer = None
         if sw_openclaw is not None:
             self.openclaw_drawer = sw_openclaw.OpenClawDrawer(
@@ -6339,23 +6513,175 @@ class SmartWorkManager(QMainWindow):
                 on_open_sync=lambda: self.go_page(PAGE_SYNC),
                 log=log_error,
                 stage_files_dir=STAGE_FILES_DIR,
-                parent=central,
+                parent=self.main_splitter,
             )
             self.openclaw_drawer.closed.connect(lambda: self.openclaw_btn.setChecked(False))
             self.openclaw_drawer.hide()
-            root.addWidget(self.openclaw_drawer)
+            self.main_splitter.addWidget(self.openclaw_drawer)
+            self.main_splitter.setStretchFactor(1, 0)
         else:
             self.openclaw_btn.setVisible(False)
+        self.main_splitter.splitterMoved.connect(self._on_main_splitter_moved)
+        root.addWidget(self.main_splitter, 1)
         self.setStyleSheet(build_app_style())
         self.go_page(0)
 
     def _toggle_openclaw_drawer(self, checked):
         if self.openclaw_drawer is None:
             return
-        self.openclaw_drawer.setVisible(bool(checked))
         if checked:
+            self._content_layout.setContentsMargins(18, 18, 18, 18)
+            self.openclaw_drawer.show()
+            total_w = self.main_splitter.width()
+            if total_w <= 0:
+                total_w = max(800, self.width() - 236)
+            if sw_openclaw is not None:
+                drawer_w = sw_openclaw.choose_drawer_width(total_w, self._openclaw_drawer_width)
+            else:
+                drawer_w = max(320, min(self._openclaw_drawer_width, int(total_w * 0.42)))
+            self.main_splitter.setSizes([max(400, total_w - drawer_w), drawer_w])
             self.openclaw_drawer.refresh_account_state()
             self.openclaw_drawer.input_edit.setFocus()
+        else:
+            if self.openclaw_drawer.isVisible():
+                cur_w = self.openclaw_drawer.width()
+                if 320 <= cur_w <= 540:
+                    self._openclaw_drawer_width = cur_w
+            self.openclaw_drawer.hide()
+            self._content_layout.setContentsMargins(28, 22, 28, 22)
+        QTimer.singleShot(0, self._on_layout_geometry_changed)
+
+    def _on_main_splitter_moved(self, _pos, _index):
+        if self.openclaw_drawer is not None and self.openclaw_drawer.isVisible():
+            cur_w = self.openclaw_drawer.width()
+            if 320 <= cur_w <= 540:
+                self._openclaw_drawer_width = cur_w
+        self._schedule_layout_update()
+
+    def _schedule_layout_update(self):
+        if hasattr(self, "_layout_update_timer"):
+            self._layout_update_timer.start()
+
+    def _sync_header_date_label(self):
+        if not hasattr(self, "dash_date") or not hasattr(self, "today_label"):
+            return
+        d = self.dash_date
+        mode = getattr(self, "_header_mode", "wide")
+        if mode == "tight":
+            self.today_label.setText(f"{d.month:02d}.{d.day:02d} ({WEEKDAYS[d.weekday()][0]})")
+        elif mode == "compact":
+            self.today_label.setText(f"{d.year}.{d.month:02d}.{d.day:02d} ({WEEKDAYS[d.weekday()][0]})")
+        else:
+            self.today_label.setText(format_day(d))
+
+    def _update_responsive_header(self):
+        if not hasattr(self, "_content_frame"):
+            return
+        cw = self._content_frame.width()
+        if cw <= 0:
+            return
+        cur = getattr(self, "_header_mode", "wide")
+        if sw_openclaw is not None:
+            mode = sw_openclaw.choose_header_mode(cw, cur)
+        else:
+            mode = "tight" if cw < 630 else ("compact" if cw < 880 else "wide")
+        if mode == cur:
+            return
+        self._header_mode = mode
+        if hasattr(self, "_header_layout"):
+            self._header_layout.setSpacing(10 if mode == "wide" else (6 if mode == "compact" else 5))
+        self._sync_header_date_label()
+        if hasattr(self, "refresh_btn"):
+            self.refresh_btn.setText("↻  새로고침" if mode == "wide" else "↻")
+        if hasattr(self, "openclaw_btn"):
+            self.openclaw_btn.setText("🤖  AI 비서" if mode == "wide" else ("🤖 AI 비서" if mode == "compact" else "🤖 AI"))
+        if hasattr(self, "add_header_btn"):
+            self.add_header_btn.setText(
+                "＋  당일 업무 추가" if mode == "wide" else ("＋ 업무 추가" if mode == "compact" else "＋ 추가"))
+        for w in (getattr(self, "page_title", None), getattr(self, "today_label", None),
+                  getattr(self, "refresh_btn", None), getattr(self, "openclaw_btn", None),
+                  getattr(self, "add_header_btn", None)):
+            if w is not None:
+                w.setProperty("headerMode", mode)
+                w.style().unpolish(w)
+                w.style().polish(w)
+
+    def _on_layout_geometry_changed(self):
+        self._update_responsive_header()
+        self._update_calendar_layout()
+        self._update_dashboard_layout()
+        self._update_responsive_cards()
+        self._update_search_layout()
+        self._update_sync_layout()
+
+    def _content_inner_width(self):
+        if hasattr(self, "stack") and self.stack.width() > 0:
+            return self.stack.width()
+        if hasattr(self, "_content_frame") and self._content_frame.width() > 0:
+            return max(0, self._content_frame.width() - 36)
+        return 0
+
+    def _update_responsive_cards(self):
+        avail_w = self._content_inner_width()
+        if avail_w <= 0:
+            return
+        cur_stage = getattr(self, "_stage_card_compact", False)
+        if sw_openclaw is not None:
+            want_stage = sw_openclaw.choose_card_compact(avail_w, threshold=860, hysteresis=30, current_compact=cur_stage)
+        else:
+            want_stage = avail_w < (890 if cur_stage else 860)
+        if want_stage != cur_stage:
+            self._stage_card_compact = want_stage
+            if hasattr(self, "stage_task_cards"):
+                self.refresh_stage_tasks()
+
+        cur_tasks = getattr(self, "_tasks_card_compact", False)
+        if sw_openclaw is not None:
+            want_tasks = sw_openclaw.choose_card_compact(avail_w, threshold=640, hysteresis=30, current_compact=cur_tasks)
+        else:
+            want_tasks = avail_w < (670 if cur_tasks else 640)
+        if want_tasks != cur_tasks:
+            self._tasks_card_compact = want_tasks
+            if hasattr(self, "task_cards"):
+                self.refresh_tasks()
+
+    def _update_search_layout(self):
+        if not hasattr(self, "search_table"):
+            return
+        avail_w = self._content_inner_width()
+        if avail_w <= 0:
+            return
+        cur = getattr(self, "_search_compact", False)
+        if sw_openclaw is not None:
+            want = sw_openclaw.choose_card_compact(avail_w, threshold=820, hysteresis=30, current_compact=cur)
+        else:
+            want = avail_w < (850 if cur else 820)
+        if want == cur:
+            return
+        self._search_compact = want
+        widths = ((0, 62), (2, 86), (3, 128), (4, 58), (5, 64)) if want else ((0, 80), (2, 110), (3, 160), (4, 70), (5, 80))
+        for col, width in widths:
+            self.search_table.setColumnWidth(col, width)
+        if hasattr(self, "search_open_btn"):
+            self.search_open_btn.setText("설정 열기" if want else "설정 탭에서 열기")
+        if hasattr(self, "search_detail_check"):
+            self.search_detail_check.setText("상세 포함" if want else "상세 내용도 검색")
+
+    def _update_sync_layout(self):
+        if not hasattr(self, "_sync_login_box"):
+            return
+        avail_w = self._content_inner_width()
+        if avail_w <= 0:
+            return
+        cur = getattr(self, "_sync_stacked", False)
+        if sw_openclaw is not None:
+            want = sw_openclaw.choose_card_compact(avail_w, threshold=760, hysteresis=30, current_compact=cur)
+        else:
+            want = avail_w < (790 if cur else 760)
+        if want == cur:
+            return
+        self._sync_stacked = want
+        self._sync_login_box.setDirection(QBoxLayout.TopToBottom if want else QBoxLayout.LeftToRight)
 
     def _on_openclaw_tasks_changed(self, layer_id):
         self.last_reminder_minute = None
@@ -6686,13 +7012,29 @@ class SmartWorkManager(QMainWindow):
         self.sync_status_label.setWordWrap(True)
         form.addWidget(self.sync_status_label)
 
-        login_row = QHBoxLayout()
-        login_row.setSpacing(8)
+        self._sync_stacked = False
+        login_box = QBoxLayout(QBoxLayout.LeftToRight)
+        login_box.setSpacing(8)
+        self._sync_login_box = login_box
+
+        fields_wrap = QWidget()
+        fields_wrap.setObjectName("plain")
+        fields_row = QHBoxLayout(fields_wrap)
+        fields_row.setContentsMargins(0, 0, 0, 0)
+        fields_row.setSpacing(8)
         self.sync_email_edit = QLineEdit(str(saved.get("email", "")))
         self.sync_email_edit.setPlaceholderText("이메일")
         self.sync_password_edit = QLineEdit()
         self.sync_password_edit.setPlaceholderText("비밀번호")
         self.sync_password_edit.setEchoMode(QLineEdit.Password)
+        fields_row.addWidget(self.sync_email_edit, 3)
+        fields_row.addWidget(self.sync_password_edit, 2)
+
+        btns_wrap = QWidget()
+        btns_wrap.setObjectName("plain")
+        btns_row = QHBoxLayout(btns_wrap)
+        btns_row.setContentsMargins(0, 0, 0, 0)
+        btns_row.setSpacing(8)
         self.sync_login_btn = QPushButton("로그인")
         self.sync_login_btn.setObjectName("primary")
         self.sync_login_btn.setAutoDefault(False)
@@ -6700,12 +7042,14 @@ class SmartWorkManager(QMainWindow):
         self.sync_register_btn.setAutoDefault(False)
         self.sync_logout_btn = QPushButton("로그아웃")
         self.sync_logout_btn.setAutoDefault(False)
-        login_row.addWidget(self.sync_email_edit, 3)
-        login_row.addWidget(self.sync_password_edit, 2)
-        login_row.addWidget(self.sync_login_btn)
-        login_row.addWidget(self.sync_register_btn)
-        login_row.addWidget(self.sync_logout_btn)
-        form.addLayout(login_row)
+        btns_row.addWidget(self.sync_login_btn)
+        btns_row.addWidget(self.sync_register_btn)
+        btns_row.addWidget(self.sync_logout_btn)
+        btns_row.addStretch(1)
+
+        login_box.addWidget(fields_wrap, 1)
+        login_box.addWidget(btns_wrap, 0)
+        form.addLayout(login_box)
 
         option_row = QHBoxLayout()
         option_row.setSpacing(10)
@@ -7049,10 +7393,20 @@ class SmartWorkManager(QMainWindow):
         nav_index = NAV_PAGES.index(index)
         self.page_title.setText(NAV_ITEMS[nav_index][1])
         self.nav_buttons[nav_index].setChecked(True)
+        if index == PAGE_CALENDAR:
+            QTimer.singleShot(0, self._update_calendar_layout)
+        elif index == PAGE_DASHBOARD:
+            QTimer.singleShot(0, self._update_dashboard_layout)
+        elif index == PAGE_TASKS:
+            QTimer.singleShot(0, self._update_responsive_cards)
+        elif index == PAGE_SYNC:
+            QTimer.singleShot(0, self._update_sync_layout)
         if index == PAGE_STAGE_TASKS:
             self.stage_tabs.setCurrentIndex(0)
+            self._update_responsive_cards()
             self.refresh_stage_tasks()
         if index == PAGE_SEARCH:
+            self._update_search_layout()
             self.refresh_search()
             self.search_edit.setFocus()
             self.search_edit.selectAll()
@@ -7103,6 +7457,8 @@ class SmartWorkManager(QMainWindow):
         add_btn.clicked.connect(lambda _=False: self.open_stage_task_dialog())
         top.addWidget(add_btn)
         root.addLayout(top)
+        self._stage_card_compact = False
+        self._tasks_card_compact = False
         self.stage_task_cards = CardList()
         root.addWidget(self.stage_task_cards, 1)
         self.stage_task_filter.currentIndexChanged.connect(lambda _=0: self.refresh_stage_tasks())
@@ -7124,9 +7480,11 @@ class SmartWorkManager(QMainWindow):
                  or (view == "done" and r["task_completed"])]
         self.stage_task_info.setText(
             f"진행 중 {active}건 · 전체 완료 {len(rows) - active}건" if rows else "등록된 단계별 업무가 없습니다.")
+        compact = getattr(self, "_stage_card_compact", False)
         cards = [(str(r["id"]), StageTaskCard(
             r, on_toast=self.open_stage_toast, on_edit=self.open_stage_task_dialog,
-            on_delete=self.delete_stage_task, on_done=self.toggle_stage_task_done)) for r in shown]
+            on_delete=self.delete_stage_task, on_done=self.toggle_stage_task_done,
+            compact=compact)) for r in shown]
         self.stage_task_cards.set_cards(
             cards, "등록된 단계별 업무가 없습니다.\n오른쪽 위 [단계별 업무 등록]으로 추가해 보세요."
             if not rows else "이 보기에 해당하는 업무가 없습니다.")
@@ -7407,14 +7765,17 @@ class SmartWorkManager(QMainWindow):
         root.addLayout(row)
 
         buttons = QHBoxLayout()
+        buttons.setSpacing(6)
         self.stage_add_btn = QPushButton("＋ 단계 추가")
-        self.stage_remove_btn = QPushButton("－ 선택 단계 삭제")
-        self.stage_up_btn = QPushButton("↑ 순서 올리기")
-        self.stage_down_btn = QPushButton("↓ 순서 내리기")
+        self.stage_remove_btn = QPushButton("－ 선택 삭제")
+        self.stage_up_btn = QPushButton("↑ 올리기")
+        self.stage_down_btn = QPushButton("↓ 내리기")
         self.stage_save_btn = QPushButton("템플릿 저장")
         self.stage_load_btn = QPushButton("불러오기")
+        stage_btn_style = "QPushButton { padding: 6px 10px; font-size: 9pt; }"
         for b in (self.stage_add_btn, self.stage_remove_btn, self.stage_up_btn,
                   self.stage_down_btn, self.stage_load_btn, self.stage_save_btn):
+            b.setStyleSheet(stage_btn_style)
             buttons.addWidget(b)
         root.addLayout(buttons)
 
@@ -7424,11 +7785,14 @@ class SmartWorkManager(QMainWindow):
         root.addWidget(self.stage_list, 1)
 
         bottom = QHBoxLayout()
+        bottom.setSpacing(6)
         self.stage_template_combo = QComboBox()
-        self.stage_template_combo.setMinimumWidth(260)
+        self.stage_template_combo.setMinimumWidth(140)
         self.stage_new_template_btn = QPushButton("새 템플릿")
         self.stage_delete_template_btn = QPushButton("템플릿 삭제")
-        self.stage_refresh_btn = QPushButton("목록 새로고침")
+        self.stage_refresh_btn = QPushButton("새로고침")
+        for b in (self.stage_new_template_btn, self.stage_delete_template_btn, self.stage_refresh_btn):
+            b.setStyleSheet(stage_btn_style)
         bottom.addWidget(QLabel("저장된 템플릿"))
         bottom.addWidget(self.stage_template_combo, 1)
         bottom.addWidget(self.stage_new_template_btn)
@@ -7561,45 +7925,86 @@ class SmartWorkManager(QMainWindow):
         self.cal_month = today.replace(day=1)
         self.cal_selected = today
         self._cal_cells = []
-        layout = QHBoxLayout(self.calendar_tab)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(16)
+        self._cal_is_vertical = False
+        self._cal_detail_collapsed = False
+        self._cal_detail_items = []
+        self._cal_detail_last_width = 0
+        self._cal_legend_wrapped = False
+        self._cal_detail_relayout_timer = QTimer(self)
+        self._cal_detail_relayout_timer.setSingleShot(True)
+        self._cal_detail_relayout_timer.setInterval(30)
+        self._cal_detail_relayout_timer.timeout.connect(self._relayout_calendar_detail_if_needed)
 
-        left = QVBoxLayout()
-        left.setSpacing(10)
-        nav = QHBoxLayout()
-        nav.setSpacing(8)
+        layout = QVBoxLayout(self.calendar_tab)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self.cal_splitter = QSplitter(Qt.Horizontal)
+        self.cal_splitter.setChildrenCollapsible(False)
+        self.cal_splitter.setHandleWidth(6)
+        self.cal_splitter.splitterMoved.connect(self._on_cal_splitter_moved)
+
+        # ── 달력 영역 (상단 네비 + 월간 그리드) ──
+        self.cal_main_pane = QWidget()
+        self.cal_main_pane.setObjectName("plain")
+        left = QVBoxLayout(self.cal_main_pane)
+        left.setContentsMargins(0, 0, 0, 0)
+        left.setSpacing(8)
+
+        nav_wrap = QVBoxLayout()
+        nav_wrap.setContentsMargins(0, 0, 0, 0)
+        nav_wrap.setSpacing(4)
+
+        self.cal_nav_row = QHBoxLayout()
+        self.cal_nav_row.setSpacing(6)
         prev_btn = QPushButton("◀")
-        prev_btn.setFixedWidth(46)
+        prev_btn.setObjectName("calNavBtn")
+        prev_btn.setFixedSize(36, 34)
+        prev_btn.setCursor(Qt.PointingHandCursor)
         prev_btn.setToolTip("이전 달")
         prev_btn.clicked.connect(lambda: self.shift_calendar_month(-1))
         next_btn = QPushButton("▶")
-        next_btn.setFixedWidth(46)
+        next_btn.setObjectName("calNavBtn")
+        next_btn.setFixedSize(36, 34)
+        next_btn.setCursor(Qt.PointingHandCursor)
         next_btn.setToolTip("다음 달")
         next_btn.clicked.connect(lambda: self.shift_calendar_month(1))
         today_btn = QPushButton("오늘")
+        today_btn.setObjectName("calTodayBtn")
+        today_btn.setFixedHeight(34)
+        today_btn.setCursor(Qt.PointingHandCursor)
         today_btn.clicked.connect(self.go_calendar_today)
         self.cal_title = QLabel()
-        self.cal_title.setStyleSheet("font-size: 16pt; font-weight: 800; color: #ffffff;")
-        self.cal_title.setMinimumWidth(150)
+        self.cal_title.setStyleSheet("font-size: 15pt; font-weight: 800; color: #ffffff;")
+        self.cal_title.setMinimumWidth(124)
         self.cal_title.setAlignment(Qt.AlignCenter)
-        legend = QLabel(
+        self.cal_legend = QLabel(
             f'<span style="color:{CAL_COLORS["upcoming"]}">● 예정</span> &nbsp; '
             f'<span style="color:{CAL_COLORS["pending"]}">● 오늘 미완료</span> &nbsp; '
             f'<span style="color:{CAL_COLORS["overdue"]}">● 기한 지남</span> &nbsp; '
             f'<span style="color:{CAL_COLORS["done"]}">● 완료</span>')
-        legend.setTextFormat(Qt.RichText)
-        legend.setObjectName("hintLabel")
-        nav.addWidget(prev_btn)
-        nav.addWidget(self.cal_title)
-        nav.addWidget(next_btn)
-        nav.addSpacing(8)
-        nav.addWidget(today_btn)
-        nav.addStretch(1)
-        nav.addWidget(legend)
-        left.addLayout(nav)
+        self.cal_legend.setTextFormat(Qt.RichText)
+        self.cal_legend.setObjectName("hintLabel")
+        self.cal_legend.setStyleSheet("font-size: 8.5pt; color: #a8a8a8;")
+        self.cal_nav_row.addWidget(prev_btn)
+        self.cal_nav_row.addWidget(self.cal_title)
+        self.cal_nav_row.addWidget(next_btn)
+        self.cal_nav_row.addSpacing(4)
+        self.cal_nav_row.addWidget(today_btn)
+        self.cal_nav_row.addStretch(1)
+        self.cal_nav_row.addWidget(self.cal_legend)
+        nav_wrap.addLayout(self.cal_nav_row)
 
-        self.cal_grid = QGridLayout()
+        self.cal_legend_row = QHBoxLayout()
+        self.cal_legend_row.setContentsMargins(2, 0, 0, 0)
+        self.cal_legend_row.setSpacing(0)
+        nav_wrap.addLayout(self.cal_legend_row)
+        left.addLayout(nav_wrap)
+
+        self.cal_grid_container = QWidget()
+        self.cal_grid_container.setObjectName("plain")
+        self.cal_grid = QGridLayout(self.cal_grid_container)
+        self.cal_grid.setContentsMargins(0, 0, 0, 0)
         self.cal_grid.setSpacing(4)
         for col, name in enumerate(CAL_WEEKDAY_NAMES):
             head = QLabel(name)
@@ -7609,21 +8014,47 @@ class SmartWorkManager(QMainWindow):
             self.cal_grid.addWidget(head, 0, col)
             self.cal_grid.setColumnStretch(col, 1)
         self.cal_grid.setRowStretch(0, 0)
-        left.addLayout(self.cal_grid, 1)
-        layout.addLayout(left, 1)
+        left.addWidget(self.cal_grid_container, 1)
+        self.cal_splitter.addWidget(self.cal_main_pane)
 
+        # ── 선택 날짜 상세 패널 (넓을 때는 우측, AI 열림 등 좁을 때는 달력 아래로 자동 이동) ──
         panel = QFrame()
         panel.setObjectName("panel")
-        panel.setFixedWidth(320)
+        panel.setMinimumWidth(260)
+        panel.setMaximumWidth(420)
+        self.cal_detail_panel = panel
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(16, 14, 16, 14)
         pl.setSpacing(6)
+        self.cal_detail_layout = pl
+
+        head_top = QHBoxLayout()
+        head_top.setContentsMargins(0, 0, 0, 0)
+        head_top.setSpacing(8)
         self.cal_detail_title = QLabel()
         self.cal_detail_title.setObjectName("panelTitle")
-        self.cal_detail_title.setWordWrap(True)
+        self.cal_detail_title.setWordWrap(False)
+        head_top.addWidget(self.cal_detail_title)
+        self.cal_detail_sub_inline = QLabel()
+        self.cal_detail_sub_inline.setObjectName("panelSub")
+        self.cal_detail_sub_inline.setMinimumWidth(0)
+        self.cal_detail_sub_inline.setVisible(False)
+        head_top.addWidget(self.cal_detail_sub_inline, 1)
+        head_top.addStretch(0)
+        self.cal_detail_toggle_btn = QPushButton("접기 ▾")
+        self.cal_detail_toggle_btn.setObjectName("calToggleBtn")
+        self.cal_detail_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.cal_detail_toggle_btn.setToolTip("선택 날짜 업무 목록 접기/펼치기")
+        self.cal_detail_toggle_btn.setVisible(False)
+        self.cal_detail_toggle_btn.clicked.connect(self._toggle_cal_detail_collapse)
+        head_top.addWidget(self.cal_detail_toggle_btn)
+        pl.addLayout(head_top)
+
         self.cal_detail_sub = QLabel()
         self.cal_detail_sub.setObjectName("panelSub")
         self.cal_detail_sub.setWordWrap(True)
+        pl.addWidget(self.cal_detail_sub)
+
         self.cal_detail_list = DragOutListWidget(self.add_task_notification_from_drag)
         self.cal_detail_list.setFrameShape(QFrame.NoFrame)
         self.cal_detail_list.setSelectionMode(QAbstractItemView.NoSelection)
@@ -7633,13 +8064,126 @@ class SmartWorkManager(QMainWindow):
             "QListWidget::item { border-bottom: 1px solid #343434; }")
         self.cal_detail_list.setToolTip("더블클릭하면 해당 업무 설정으로 이동합니다")
         self.cal_detail_list.itemDoubleClicked.connect(self.on_calendar_item_open)
-        pl.addWidget(self.cal_detail_title)
-        pl.addWidget(self.cal_detail_sub)
-        pl.addSpacing(4)
-        pl.addWidget(wrap_scroll_area_with_scrollbar(self.cal_detail_list), 1)
-        layout.addWidget(panel)
-        self.cal_overlay = CalendarSpanOverlay(self.calendar_tab)  # 기간 업무 연결 띠
+        self.cal_detail_list_wrap = wrap_scroll_area_with_scrollbar(self.cal_detail_list)
+        pl.addWidget(self.cal_detail_list_wrap, 1)
+
+        self.cal_splitter.addWidget(panel)
+        self.cal_splitter.setStretchFactor(0, 1)
+        self.cal_splitter.setStretchFactor(1, 0)
+        layout.addWidget(self.cal_splitter, 1)
+
+        self.cal_overlay = CalendarSpanOverlay(self.cal_grid_container)  # 기간 업무 연결 띠
         self.refresh_calendar()
+
+    def _toggle_cal_detail_collapse(self):
+        self._cal_detail_collapsed = not self._cal_detail_collapsed
+        self._apply_cal_detail_collapse()
+
+    def _apply_cal_detail_collapse(self):
+        if not hasattr(self, "cal_detail_panel") or not self._cal_is_vertical:
+            return
+        if self._cal_detail_collapsed:
+            self.cal_detail_list_wrap.setVisible(False)
+            self.cal_detail_layout.setContentsMargins(14, 8, 14, 8)
+            self.cal_detail_panel.setMinimumHeight(48)
+            self.cal_detail_panel.setMaximumHeight(48)
+            self.cal_detail_toggle_btn.setText("펼치기 ▴")
+        else:
+            self.cal_detail_list_wrap.setVisible(True)
+            self.cal_detail_layout.setContentsMargins(14, 9, 14, 10)
+            self.cal_detail_panel.setMinimumHeight(135)
+            self.cal_detail_panel.setMaximumHeight(16777215)
+            self.cal_detail_toggle_btn.setText("접기 ▾")
+            total_h = self.cal_splitter.height()
+            if total_h > 260:
+                cal_h = max(280, int(total_h * 0.65))
+                det_h = max(145, total_h - cal_h)
+                self.cal_splitter.setSizes([cal_h, det_h])
+                self._cal_vertical_sized = True
+            else:
+                self._cal_vertical_sized = False
+        QTimer.singleShot(0, self.cal_overlay.update)
+        self._cal_detail_relayout_timer.start()
+
+    def _update_calendar_legend_wrap(self):
+        if not hasattr(self, "cal_main_pane") or not hasattr(self, "cal_legend"):
+            return
+        pane_w = self.cal_main_pane.width()
+        if pane_w <= 0:
+            return
+        want_wrap = pane_w < 580
+        if want_wrap == self._cal_legend_wrapped:
+            return
+        self._cal_legend_wrapped = want_wrap
+        if want_wrap:
+            self.cal_nav_row.removeWidget(self.cal_legend)
+            self.cal_legend_row.addWidget(self.cal_legend)
+        else:
+            self.cal_legend_row.removeWidget(self.cal_legend)
+            self.cal_nav_row.addWidget(self.cal_legend)
+
+    def _update_calendar_layout(self, force=False):
+        if not hasattr(self, "cal_splitter"):
+            return
+        avail_w = self.calendar_tab.width()
+        if avail_w <= 0 and hasattr(self, "_content_frame"):
+            avail_w = max(0, self._content_frame.width() - 40)
+        if avail_w <= 0:
+            return
+        if sw_openclaw is not None:
+            want_vertical = sw_openclaw.choose_calendar_vertical(avail_w, self._cal_is_vertical)
+        else:
+            want_vertical = avail_w < (900 if self._cal_is_vertical else 860)
+
+        orientation_changed = force or (want_vertical != self._cal_is_vertical)
+        if orientation_changed:
+            self._cal_is_vertical = want_vertical
+            if want_vertical:
+                self.cal_splitter.setOrientation(Qt.Vertical)
+                self.cal_detail_panel.setMinimumWidth(0)
+                self.cal_detail_panel.setMaximumWidth(16777215)
+                self.cal_detail_layout.setContentsMargins(14, 9, 14, 10)
+                self.cal_detail_title.setWordWrap(False)
+                self.cal_detail_sub.setVisible(False)
+                self.cal_detail_sub_inline.setVisible(True)
+                self.cal_detail_toggle_btn.setVisible(True)
+                self._apply_cal_detail_collapse()
+            else:
+                self.cal_splitter.setOrientation(Qt.Horizontal)
+                self.cal_detail_list_wrap.setVisible(True)
+                self.cal_detail_panel.setMinimumHeight(0)
+                self.cal_detail_panel.setMaximumHeight(16777215)
+                self.cal_detail_panel.setMinimumWidth(260)
+                self.cal_detail_panel.setMaximumWidth(420)
+                self.cal_detail_layout.setContentsMargins(16, 14, 16, 14)
+                self.cal_detail_title.setWordWrap(True)
+                self.cal_detail_sub.setVisible(True)
+                self.cal_detail_sub_inline.setVisible(False)
+                self.cal_detail_toggle_btn.setVisible(False)
+                self._cal_vertical_sized = False
+                self.cal_splitter.setSizes([max(480, avail_w - 320), 320])
+            self.refresh_calendar()
+        elif want_vertical and not self._cal_detail_collapsed and not getattr(self, "_cal_vertical_sized", False):
+            self._apply_cal_detail_collapse()
+        self._update_calendar_legend_wrap()
+        self._cal_detail_relayout_timer.start()
+        if hasattr(self, "cal_overlay"):
+            QTimer.singleShot(0, self.cal_overlay.update)
+
+    def _on_cal_splitter_moved(self, _pos, _index):
+        self._update_calendar_legend_wrap()
+        self._cal_detail_relayout_timer.start()
+        if hasattr(self, "cal_overlay"):
+            QTimer.singleShot(0, self.cal_overlay.update)
+
+    def _relayout_calendar_detail_if_needed(self):
+        if not hasattr(self, "cal_detail_list") or not self.cal_detail_list_wrap.isVisible():
+            return
+        vp_w = self.cal_detail_list.viewport().width()
+        if vp_w < 120:
+            return
+        if abs(vp_w - self._cal_detail_last_width) >= 16:
+            self._render_calendar_detail(self._cal_detail_items)
 
     def shift_calendar_month(self, delta):
         y, m = self.cal_month.year, self.cal_month.month + delta
@@ -7681,7 +8225,16 @@ class SmartWorkManager(QMainWindow):
             self._cal_cells = []
             if hasattr(self, "cal_overlay"):
                 self.cal_overlay.segments = []   # 지워진 칸을 가리키지 않게 먼저 비움
-            max_chips = 2 if len(weeks) >= 6 else 3
+            if sw_openclaw is not None:
+                cell_metrics = sw_openclaw.compute_calendar_cell_metrics(len(weeks), self._cal_is_vertical)
+            else:
+                cell_metrics = {
+                    "max_chips": 2 if (self._cal_is_vertical or len(weeks) >= 6) else 3,
+                    "min_height": 50 if self._cal_is_vertical else 70,
+                    "chip_h": 16 if self._cal_is_vertical else CAL_CHIP_H,
+                    "compact": bool(self._cal_is_vertical),
+                }
+            max_chips = cell_metrics["max_chips"]
             segments = []
             for row, week in enumerate(weeks, start=1):
                 placed, lane_count, hidden = layout_calendar_week(week, entries, max_chips)
@@ -7691,7 +8244,10 @@ class SmartWorkManager(QMainWindow):
                         day, day.month == self.cal_month.month, entries.get(day, []), day == today,
                         day == self.cal_selected, holiday_name(day), self.select_calendar_day,
                         max_chips=max_chips, on_open=self.open_dashboard_for_day,
-                        lanes=lane_count, hidden_spans=hidden.get(day, 0))
+                        lanes=lane_count, hidden_spans=hidden.get(day, 0),
+                        min_height=cell_metrics["min_height"],
+                        chip_h=cell_metrics["chip_h"],
+                        compact=cell_metrics["compact"])
                     self.cal_grid.addWidget(cell, row, col)
                     self._cal_cells.append(cell)
                     week_cells[day] = cell
@@ -7713,6 +8269,7 @@ class SmartWorkManager(QMainWindow):
             log_error(f"캘린더 갱신 오류: {type(exc).__name__}: {exc}")
 
     def _render_calendar_detail(self, items):
+        self._cal_detail_items = list(items)
         day = self.cal_selected
         holiday = holiday_name(day)
         title = f"{day.month}월 {day.day}일 ({WEEKDAYS[day.weekday()][0]})"
@@ -7722,12 +8279,19 @@ class SmartWorkManager(QMainWindow):
             title += " · 주말"
         self.cal_detail_title.setText(title)
         done = sum(1 for e in items if e["state"] == "done")
-        self.cal_detail_sub.setText(
-            f"알림 {len(items)}건 · 완료 {done}건 · 미완료 {len(items) - done}건" if items else "알림이 없습니다.")
+        sub_text = f"알림 {len(items)}건 · 완료 {done}건 · 미완료 {len(items) - done}건" if items else "알림이 없습니다."
+        self.cal_detail_sub.setText(sub_text)
+        if hasattr(self, "cal_detail_sub_inline"):
+            self.cal_detail_sub_inline.setText(f"·  {sub_text}")
         lst = self.cal_detail_list
         lst.clear()
-        width = 250
-        # 우측 상세 목록에서는 완료 업무를 항상 맨 아래에 배치합니다.
+        vp_w = lst.viewport().width()
+        if vp_w < 120:
+            panel_w = self.cal_detail_panel.width() if hasattr(self, "cal_detail_panel") else 320
+            vp_w = max(250, panel_w - 56)
+        self._cal_detail_last_width = vp_w
+        width = max(200, vp_w - 14)
+        # 상세 목록에서는 완료 업무를 항상 맨 아래에 배치합니다.
         ordered_items = sorted(
             items,
             key=lambda e: (e.get("state") == "done", e.get("time", ""),
@@ -7754,7 +8318,7 @@ class SmartWorkManager(QMainWindow):
             label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
             item = QListWidgetItem()
             item.setData(Qt.UserRole, e["key"])
-            item.setSizeHint(QSize(width, label.heightForWidth(width) + 18))
+            item.setSizeHint(QSize(width, label.heightForWidth(width) + 16))
             lst.addItem(item)
             lst.setItemWidget(item, label)
 
@@ -7796,61 +8360,76 @@ class SmartWorkManager(QMainWindow):
     def _build_dashboard(self):
         layout = QVBoxLayout(self.dashboard_tab)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(16)
+        layout.setSpacing(14)
+        self._dash_root_layout = layout
+        self._dash_stacked = False
+        self._dash_side_collapsed = False
 
         self.dash_date = date.today()
         self.dash_follow_today = True  # 오늘을 보고 있으면 자정에 새 오늘로 자동 이동
         nav = QHBoxLayout()
-        nav.setSpacing(8)
+        nav.setSpacing(6)
         nav_label = QLabel("조회 날짜")
         nav_label.setObjectName("fieldLabel")
         dprev = QPushButton("◀")
-        dprev.setFixedWidth(46)
+        dprev.setObjectName("calNavBtn")
+        dprev.setFixedSize(36, 34)
+        dprev.setCursor(Qt.PointingHandCursor)
         dprev.setToolTip("하루 전")
         dprev.clicked.connect(lambda: self.set_dashboard_date(self.dash_date - timedelta(days=1)))
         self.dash_date_edit = QDateEdit()
         self.dash_date_edit.setCalendarPopup(True)
         self.dash_date_edit.setDisplayFormat("yyyy-MM-dd")
         self.dash_date_edit.setDate(QDate.currentDate())
-        self.dash_date_edit.setFixedWidth(160)
+        self.dash_date_edit.setFixedWidth(136)
         self.dash_date_edit.dateChanged.connect(
             lambda q: self.set_dashboard_date(date(q.year(), q.month(), q.day())))
         dnext = QPushButton("▶")
-        dnext.setFixedWidth(46)
+        dnext.setObjectName("calNavBtn")
+        dnext.setFixedSize(36, 34)
+        dnext.setCursor(Qt.PointingHandCursor)
         dnext.setToolTip("하루 뒤")
         dnext.clicked.connect(lambda: self.set_dashboard_date(self.dash_date + timedelta(days=1)))
         dtoday = QPushButton("오늘")
+        dtoday.setObjectName("calTodayBtn")
+        dtoday.setFixedHeight(34)
+        dtoday.setCursor(Qt.PointingHandCursor)
         dtoday.clicked.connect(lambda: self.set_dashboard_date(date.today()))
-        self.dash_date_info = QLabel()
+        self.dash_date_info = ElideLabel("")
         self.dash_date_info.setObjectName("hintLabel")
         for w in (nav_label, dprev, self.dash_date_edit, dnext, dtoday):
             nav.addWidget(w)
-        nav.addSpacing(10)
-        nav.addWidget(self.dash_date_info)
-        nav.addStretch(1)
+        nav.addSpacing(8)
+        nav.addWidget(self.dash_date_info, 1)
         layout.addLayout(nav)
 
         stats = QHBoxLayout()
-        stats.setSpacing(14)
+        stats.setSpacing(12)
+        self._dash_stats_layout = stats
         self.stat_total = StatCard("오늘 전체 업무", "▦", BLUE)
         self.stat_done = StatCard("완료", "✔", GREEN)
         self.stat_pending = StatCard("미완료", "●", ORANGE)
         self.stat_rate = StatCard("완료율", "%", ACCENT)
-        for card in (self.stat_total, self.stat_done, self.stat_pending, self.stat_rate):
+        self._dash_stat_cards = (self.stat_total, self.stat_done, self.stat_pending, self.stat_rate)
+        for card in self._dash_stat_cards:
             stats.addWidget(card, 1)
         layout.addLayout(stats)
 
-        body = QHBoxLayout()
-        body.setSpacing(16)
+        self.dash_splitter = QSplitter(Qt.Horizontal)
+        self.dash_splitter.setChildrenCollapsible(False)
+        self.dash_splitter.setHandleWidth(6)
 
         list_panel = QFrame()
         list_panel.setObjectName("panel")
         list_panel.setAttribute(Qt.WA_StyledBackground, True)
+        list_panel.setMinimumWidth(0)
+        self.dash_list_panel = list_panel
         lp = QVBoxLayout(list_panel)
-        lp.setContentsMargins(18, 16, 18, 16)
-        lp.setSpacing(12)
+        lp.setContentsMargins(16, 14, 16, 14)
+        lp.setSpacing(10)
+        self.dash_list_layout = lp
         head = QHBoxLayout()
-        head.setSpacing(10)
+        head.setSpacing(8)
         self.dash_list_title = QLabel("오늘의 업무 목록")
         self.dash_list_title.setObjectName("panelTitle")
         head.addWidget(self.dash_list_title)
@@ -7861,6 +8440,7 @@ class SmartWorkManager(QMainWindow):
         seg = QFrame()
         seg.setObjectName("segment")
         seg.setAttribute(Qt.WA_StyledBackground, True)
+        seg.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         seg_layout = QHBoxLayout(seg)
         seg_layout.setContentsMargins(3, 3, 3, 3)
         seg_layout.setSpacing(2)
@@ -7870,6 +8450,7 @@ class SmartWorkManager(QMainWindow):
         for key, label in (("all", "전체"), ("pending", "미완료"), ("done", "완료")):
             b = QPushButton(label)
             b.setObjectName("segBtn")
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             b.setCheckable(True)
             b.setChecked(key == "all")
             b.setCursor(Qt.PointingHandCursor)
@@ -7889,8 +8470,8 @@ class SmartWorkManager(QMainWindow):
                 "QFrame#taskGroup { background: rgba(255,255,255,0.025);"
                 " border: 1px solid #3a3a3a; border-radius: 12px; }")
             bl = QVBoxLayout(box)
-            bl.setContentsMargins(12, 10, 12, 12)
-            bl.setSpacing(8)
+            bl.setContentsMargins(12, 9, 12, 10)
+            bl.setSpacing(6)
             gh = QHBoxLayout()
             gh.setSpacing(8)
             bar = QLabel()
@@ -7920,37 +8501,161 @@ class SmartWorkManager(QMainWindow):
             lp.addWidget(box, 1)  # 두 박스가 높이를 똑같이 나눠 가짐
             self.dash_groups[gkey] = {"title": gtitle, "count": gc, "scroll": scroll,
                                       "host": host, "layout": host_layout}
-        body.addWidget(list_panel, 1)
+        self.dash_splitter.addWidget(list_panel)
 
         side_panel = QFrame()
         side_panel.setObjectName("panel")
         side_panel.setAttribute(Qt.WA_StyledBackground, True)
-        side_panel.setFixedWidth(300)
+        side_panel.setMinimumWidth(260)
+        side_panel.setMaximumWidth(340)
+        self.dash_side_panel = side_panel
         sp = QVBoxLayout(side_panel)
-        sp.setContentsMargins(18, 16, 18, 16)
+        sp.setContentsMargins(16, 14, 16, 14)
         sp.setSpacing(10)
+        self.dash_side_layout = sp
+
+        side_head = QHBoxLayout()
+        side_head.setContentsMargins(0, 0, 0, 0)
+        side_head.setSpacing(8)
         self.dash_ring_title = QLabel("오늘의 진행")
         self.dash_ring_title.setObjectName("panelTitle")
-        sp.addWidget(self.dash_ring_title)
+        side_head.addWidget(self.dash_ring_title)
+        self.dash_side_inline = ElideLabel("")
+        self.dash_side_inline.setObjectName("panelSub")
+        self.dash_side_inline.setVisible(False)
+        side_head.addWidget(self.dash_side_inline, 1)
+        self.dash_side_toggle_btn = QPushButton("접기 ▾")
+        self.dash_side_toggle_btn.setObjectName("calToggleBtn")
+        self.dash_side_toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.dash_side_toggle_btn.setToolTip("진행률·남은 업무 영역 접기/펼치기")
+        self.dash_side_toggle_btn.setVisible(False)
+        self.dash_side_toggle_btn.clicked.connect(self._toggle_dash_side_collapse)
+        side_head.addWidget(self.dash_side_toggle_btn)
+        sp.addLayout(side_head)
+
+        self.dash_side_body = QWidget()
+        self.dash_side_body.setObjectName("plain")
+        body_box = QBoxLayout(QBoxLayout.TopToBottom, self.dash_side_body)
+        body_box.setContentsMargins(0, 0, 0, 0)
+        body_box.setSpacing(10)
+        self.dash_side_body_layout = body_box
+
         self.ring = RingProgress(150)
-        sp.addWidget(self.ring, 0, Qt.AlignHCenter)
-        sp.addSpacing(6)
-        left_title = QLabel("남은 업무")
-        left_title.setObjectName("panelTitle")
-        sp.addWidget(left_title)
+        body_box.addWidget(self.ring, 0, Qt.AlignCenter)
+
+        upcoming_wrap = QWidget()
+        upcoming_wrap.setObjectName("plain")
+        uw_lay = QVBoxLayout(upcoming_wrap)
+        uw_lay.setContentsMargins(0, 0, 0, 0)
+        uw_lay.setSpacing(6)
+        self.dash_left_title = QLabel("남은 업무")
+        self.dash_left_title.setObjectName("panelTitle")
+        uw_lay.addWidget(self.dash_left_title)
+
+        self.upcoming_scroll = QScrollArea()
+        self.upcoming_scroll.setWidgetResizable(True)
+        self.upcoming_scroll.setFrameShape(QFrame.NoFrame)
+        self.upcoming_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.upcoming_host = QWidget()
         self.upcoming_host.setObjectName("plain")
         self.upcoming_layout = QVBoxLayout(self.upcoming_host)
         self.upcoming_layout.setContentsMargins(0, 0, 0, 0)
         self.upcoming_layout.setSpacing(6)
-        sp.addWidget(self.upcoming_host)
-        sp.addStretch(1)
-        body.addWidget(side_panel)
+        self.upcoming_scroll.setWidget(self.upcoming_host)
+        uw_lay.addWidget(wrap_scroll_area_with_scrollbar(self.upcoming_scroll), 1)
+        body_box.addWidget(upcoming_wrap, 1)
 
-        layout.addLayout(body, 1)
+        sp.addWidget(self.dash_side_body, 1)
+        self.dash_splitter.addWidget(side_panel)
+        self.dash_splitter.setStretchFactor(0, 1)
+        self.dash_splitter.setStretchFactor(1, 0)
+
+        layout.addWidget(self.dash_splitter, 1)
         self._dash_rows = []
         self._dash_task_rows = {}
         self._dash_picked = None
+
+    def _toggle_dash_side_collapse(self):
+        self._dash_side_collapsed = not self._dash_side_collapsed
+        self._apply_dash_side_collapse()
+
+    def _apply_dash_side_collapse(self):
+        if not hasattr(self, "dash_side_panel") or not self._dash_stacked:
+            return
+        if self._dash_side_collapsed:
+            self.dash_side_body.setVisible(False)
+            self.dash_side_layout.setContentsMargins(14, 8, 14, 8)
+            self.dash_side_panel.setMinimumHeight(46)
+            self.dash_side_panel.setMaximumHeight(46)
+            self.dash_side_toggle_btn.setText("펼치기 ▴")
+        else:
+            self.dash_side_body.setVisible(True)
+            self.dash_side_layout.setContentsMargins(14, 10, 14, 10)
+            self.dash_side_panel.setMinimumHeight(132)
+            self.dash_side_panel.setMaximumHeight(240)
+            self.dash_side_toggle_btn.setText("접기 ▾")
+            total_h = self.dash_splitter.height()
+            if total_h > 260:
+                side_h = max(136, min(162, int(total_h * 0.30)))
+                self.dash_splitter.setSizes([max(220, total_h - side_h), side_h])
+                self._dash_vertical_sized = True
+            else:
+                self._dash_vertical_sized = False
+
+    def _update_dashboard_layout(self, force=False):
+        if not hasattr(self, "dash_splitter"):
+            return
+        avail_w = self.dashboard_tab.width()
+        if avail_w <= 0 and hasattr(self, "_content_frame"):
+            avail_w = max(0, self._content_frame.width() - 36)
+        if avail_w <= 0:
+            return
+        if sw_openclaw is not None:
+            want_stacked = sw_openclaw.choose_dashboard_stacked(avail_w, self._dash_stacked)
+        else:
+            want_stacked = avail_w < (900 if self._dash_stacked else 860)
+        if not force and want_stacked == self._dash_stacked:
+            if want_stacked and not self._dash_side_collapsed and not getattr(self, "_dash_vertical_sized", False):
+                self._apply_dash_side_collapse()
+            return
+        self._dash_stacked = want_stacked
+        for card in getattr(self, "_dash_stat_cards", ()):
+            card.set_compact(want_stacked)
+        if hasattr(self, "_dash_root_layout"):
+            self._dash_root_layout.setSpacing(10 if want_stacked else 14)
+        if hasattr(self, "_dash_stats_layout"):
+            self._dash_stats_layout.setSpacing(8 if want_stacked else 12)
+        if want_stacked:
+            self.dash_splitter.setOrientation(Qt.Vertical)
+            self.dash_side_panel.setMinimumWidth(0)
+            self.dash_side_panel.setMaximumWidth(16777215)
+            self.dash_side_body_layout.setDirection(QBoxLayout.LeftToRight)
+            self.dash_side_body_layout.setSpacing(14)
+            self.ring.set_ring_size(88)
+            self.dash_left_title.setVisible(False)
+            self.dash_side_inline.setVisible(True)
+            self.dash_side_toggle_btn.setVisible(True)
+            self.dash_list_layout.setContentsMargins(14, 10, 14, 10)
+            self.dash_list_layout.setSpacing(8)
+            self._apply_dash_side_collapse()
+        else:
+            self.dash_splitter.setOrientation(Qt.Horizontal)
+            self.dash_side_body.setVisible(True)
+            self.dash_side_panel.setMinimumHeight(0)
+            self.dash_side_panel.setMaximumHeight(16777215)
+            self.dash_side_panel.setMinimumWidth(260)
+            self.dash_side_panel.setMaximumWidth(320)
+            self.dash_side_layout.setContentsMargins(16, 14, 16, 14)
+            self.dash_side_body_layout.setDirection(QBoxLayout.TopToBottom)
+            self.dash_side_body_layout.setSpacing(10)
+            self.ring.set_ring_size(150)
+            self.dash_left_title.setVisible(True)
+            self.dash_side_inline.setVisible(False)
+            self.dash_side_toggle_btn.setVisible(False)
+            self.dash_list_layout.setContentsMargins(16, 14, 16, 14)
+            self.dash_list_layout.setSpacing(10)
+            self._dash_vertical_sized = False
+            self.dash_splitter.setSizes([max(480, avail_w - 300), 300])
 
     @staticmethod
     def _clear_layout(layout):
@@ -7965,7 +8670,7 @@ class SmartWorkManager(QMainWindow):
         """오늘의 업무 탭에서 보여줄 날짜를 바꿉니다."""
         self.dash_date = day
         self.dash_follow_today = (day == date.today())
-        self.today_label.setText(format_day(day))
+        self._sync_header_date_label()
         self.dash_date_edit.blockSignals(True)
         self.dash_date_edit.setDate(QDate(day.year, day.month, day.day))
         self.dash_date_edit.blockSignals(False)
@@ -8141,9 +8846,12 @@ class SmartWorkManager(QMainWindow):
         toolbar.setSpacing(10)
         register_btn = QPushButton("＋  당일 업무 등록")
         register_btn.setObjectName("primary")
+        register_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         register_btn.clicked.connect(self.open_daily_dialog)
         toolbar.addWidget(register_btn)
-        toolbar.addStretch(1)
+        self.daily_view_info = ElideLabel("")
+        self.daily_view_info.setObjectName("hintLabel")
+        toolbar.addWidget(self.daily_view_info, 1)
         layout.addLayout(toolbar)
 
         # 업무 1건 = 카드 1장 (웹 화면과 같은 모양). 수정/삭제는 카드의 ⋯ 메뉴나 더블클릭으로 합니다.
@@ -8153,31 +8861,34 @@ class SmartWorkManager(QMainWindow):
         self.daily_view_date = date.today()
         self.daily_view_follow_today = True  # 오늘을 보고 있으면 자정에 새 오늘로 자동 이동
         view_bar = QHBoxLayout()
-        view_bar.setSpacing(8)
+        view_bar.setSpacing(6)
         view_label = QLabel("목록 날짜")
         view_label.setObjectName("fieldLabel")
         prev_btn = QPushButton("◀")
-        prev_btn.setFixedWidth(46)
+        prev_btn.setObjectName("calNavBtn")
+        prev_btn.setFixedSize(36, 34)
+        prev_btn.setCursor(Qt.PointingHandCursor)
         prev_btn.setToolTip("하루 전")
         prev_btn.clicked.connect(lambda: self.shift_daily_view_date(-1))
         self.daily_view_edit = QDateEdit()
         self.daily_view_edit.setCalendarPopup(True)
         self.daily_view_edit.setDisplayFormat("yyyy-MM-dd")
         self.daily_view_edit.setDate(QDate.currentDate())
-        self.daily_view_edit.setFixedWidth(160)
+        self.daily_view_edit.setFixedWidth(136)
         self.daily_view_edit.dateChanged.connect(self.on_daily_view_date_changed)
         next_btn = QPushButton("▶")
-        next_btn.setFixedWidth(46)
+        next_btn.setObjectName("calNavBtn")
+        next_btn.setFixedSize(36, 34)
+        next_btn.setCursor(Qt.PointingHandCursor)
         next_btn.setToolTip("하루 뒤")
         next_btn.clicked.connect(lambda: self.shift_daily_view_date(1))
         today_btn = QPushButton("오늘")
+        today_btn.setObjectName("calTodayBtn")
+        today_btn.setFixedHeight(34)
+        today_btn.setCursor(Qt.PointingHandCursor)
         today_btn.clicked.connect(lambda: self.set_daily_view_date(date.today()))
-        self.daily_view_info = QLabel()
-        self.daily_view_info.setObjectName("hintLabel")
         for w in (view_label, prev_btn, self.daily_view_edit, next_btn, today_btn):
             view_bar.addWidget(w)
-        view_bar.addSpacing(10)
-        view_bar.addWidget(self.daily_view_info)
         view_bar.addStretch(1)
         layout.addLayout(view_bar)
         layout.addWidget(self.daily_cards, 1)
@@ -8415,9 +9126,11 @@ class SmartWorkManager(QMainWindow):
         day_text = f"{view_day.month}월 {view_day.day}일 ({WEEKDAYS[view_day.weekday()][0]})"
         if view_day == today:
             day_text = "오늘 · " + day_text
-        self.daily_view_info.setText(
+        daily_info_text = (
             f"{day_text} — 당일 업무 {len(rows)}건 (완료 {done_count}건)" if rows
             else f"{day_text} — 등록된 당일 업무가 없습니다.")
+        self.daily_view_info.setText(daily_info_text)
+        self.daily_view_info.setToolTip(daily_info_text)
         cards = []
         for r in rows:
             tid = r["id"]
@@ -8722,9 +9435,12 @@ class SmartWorkManager(QMainWindow):
         self.search_detail_check = QCheckBox("상세 내용도 검색")
         self.search_detail_check.setChecked(True)
         bar.addWidget(self.search_detail_check)
+        self._search_compact = False
         open_btn = QPushButton("설정 탭에서 열기")
+        open_btn.setToolTip("설정 탭에서 열기")
         open_btn.setAutoDefault(False)
         open_btn.clicked.connect(self.open_search_result)
+        self.search_open_btn = open_btn
         bar.addWidget(open_btn)
         bar.addSpacing(TABLE_SCROLL_GAP + TABLE_SCROLL_WIDTH)  # 표 오른쪽 끝과 맞춤
         layout.addLayout(bar)
@@ -8867,7 +9583,7 @@ class SmartWorkManager(QMainWindow):
 
     def refresh_all(self):
         ensure_occurrences(35)
-        self.today_label.setText(format_day(self.dash_date))
+        self._sync_header_date_label()
         self.refresh_dashboard()
         self.refresh_daily_tasks()
         self.refresh_tasks()
@@ -8926,9 +9642,11 @@ class SmartWorkManager(QMainWindow):
         self.dash_list_title.setText(f"{day_word}의 업무 목록")
         self.dash_ring_title.setText(f"{day_word}의 진행")
         holiday = holiday_name(view)
-        self.dash_date_info.setText(
+        date_info_text = (
             f"{view.year}년 {view.month}월 {view.day}일 ({WEEKDAYS[view.weekday()]})"
             + (f" · {holiday}" if holiday else (" · 주말" if view.weekday() >= 5 else "")))
+        self.dash_date_info.setText(date_info_text)
+        self.dash_date_info.setToolTip(date_info_text)
         rows = self._dash_rows
         total = len(rows)
         done = sum(1 for x in rows if x[4] == "완료")
@@ -8944,6 +9662,9 @@ class SmartWorkManager(QMainWindow):
             f"가장 이른 알림 {pending_rows[0][0]}" if pending_rows else "모든 업무를 완료했습니다")
         self.stat_rate.set_values(f"{percent}%", f"{done} / {total} 완료")
         self.ring.set_progress(percent, f"{percent}%", f"{done}/{total} 완료")
+        if hasattr(self, "dash_side_inline"):
+            self.dash_side_inline.setText(
+                f"·  완료 {percent}% ({done}/{total}) · 남은 업무 {len(pending_rows)}건")
 
         flt = self.dash_filter
         shown = [x for x in rows if flt == "all" or (flt == "done") == (x[4] == "완료")]
@@ -8987,28 +9708,30 @@ class SmartWorkManager(QMainWindow):
             none_label = QLabel("남은 업무가 없습니다.")
             none_label.setObjectName("panelSub")
             self.upcoming_layout.addWidget(none_label)
-        for pending in pending_rows[:6]:
+        for pending in pending_rows[:12]:
             time_text, title = pending[0], pending[1]
             item = ClickableMiniRow(pending[5], self.focus_dashboard_task, self.open_task_settings)
             item.setObjectName("miniRow")
             item.setAttribute(Qt.WA_StyledBackground, True)
             h = QHBoxLayout(item)
-            h.setContentsMargins(12, 8, 12, 8)
+            h.setContentsMargins(10, 6, 10, 6)
             h.setSpacing(8)
             dot = QLabel("●")
             dot.setStyleSheet(f"color: {ORANGE}; font-size: 8pt;")
             h.addWidget(dot)
-            t = QLabel(short_text(title, 14))
+            t = ElideLabel(title)
             t.setObjectName("miniTitle")
+            t.setToolTip(title)
             h.addWidget(t, 1)
             tm = QLabel(time_text or "")
             tm.setObjectName("miniTime")
             h.addWidget(tm)
             self.upcoming_layout.addWidget(item)
-        if len(pending_rows) > 6:
-            more = QLabel(f"외 {len(pending_rows) - 6}건")
+        if len(pending_rows) > 12:
+            more = QLabel(f"외 {len(pending_rows) - 12}건")
             more.setObjectName("panelSub")
             self.upcoming_layout.addWidget(more)
+        self.upcoming_layout.addStretch(1)
 
     def refresh_tasks(self):
         today = date.today()
@@ -9076,7 +9799,8 @@ class SmartWorkManager(QMainWindow):
                 on_open=self.open_task_edit, menu_actions=actions,
                 tooltip="더블클릭하면 수정 창이 열립니다",
                 occ_state=occ_state,
-                holiday_state=(holiday_on, lambda new_on, t=tid: self.set_task_holiday_alert(t, new_on)))
+                holiday_state=(holiday_on, lambda new_on, t=tid: self.set_task_holiday_alert(t, new_on)),
+                compact=getattr(self, "_tasks_card_compact", False))
             cards.append((tid, card))
         self.task_count_label.setText(f"{len(rows)}건")
         self.task_cards.set_cards(cards, "등록된 반복 업무가 없습니다.")
@@ -9315,7 +10039,7 @@ class SmartWorkManager(QMainWindow):
             new_minute = self.last_reminder_minute != minute_key
             if new_minute:
                 self.last_reminder_minute = minute_key
-                self.today_label.setText(format_day(self.dash_date))  # 조회 기준 날짜를 표시
+                self._sync_header_date_label()  # 조회 기준 날짜를 표시
             for layer in list(self.layers):   # 화면에 보이지 않는 레이어의 알림도 놓치지 않도록 모두 확인
                 lid = layer["id"]
                 try:
@@ -9777,6 +10501,11 @@ class SmartWorkManager(QMainWindow):
         if self._refresh_dirty:
             self._refresh_dirty = False
             QTimer.singleShot(0, self.refresh_all)
+        QTimer.singleShot(20, self._on_layout_geometry_changed)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._schedule_layout_update()
 
     def confirm_permanent_complete(self, occurrence_id):
         """영구 완료 확인창을 띄우고, 승인하면 처리합니다. 처리했으면 True."""

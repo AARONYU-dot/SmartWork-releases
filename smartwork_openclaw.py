@@ -490,10 +490,81 @@ def run_openclaw_turn(remote, connect_db, message, attachment_ids=None, layer_na
     }
 
 
+# ───────────────────────── 반응형 레이아웃 계산 헬퍼 (Qt 비의존) ─────────────────────────
+def choose_calendar_vertical(avail_width, current_vertical=False):
+    """달력 영역 가용 너비에 따라 선택 날짜 상세 패널을 아래(세로)로 내릴지 결정합니다."""
+    if avail_width is None or avail_width <= 0:
+        return bool(current_vertical)
+    return avail_width < (900 if current_vertical else 860)
+
+
+def compute_calendar_cell_metrics(week_count, is_vertical):
+    """달력 주 수와 세로 배치 여부에 따라 칸 높이·칩 높이를 계산합니다."""
+    if is_vertical:
+        if week_count >= 6:
+            return {"max_chips": 2, "min_height": 48, "chip_h": 15, "compact": True}
+        return {"max_chips": 2, "min_height": 54, "chip_h": 16, "compact": True}
+    return {
+        "max_chips": 2 if week_count >= 6 else 3,
+        "min_height": 70,
+        "chip_h": 18,
+        "compact": False,
+    }
+
+
+def choose_drawer_width(total_available_width, preferred_width=360, min_width=320, max_width=520):
+    """창 너비에 맞춰 OpenClaw AI 드로어의 적절한 너비를 계산합니다."""
+    pref = max(min_width, min(max_width, int(preferred_width or 360)))
+    if not total_available_width or total_available_width <= 0:
+        return pref
+    cap = max(min_width, int(total_available_width * 0.42))
+    return max(min_width, min(pref, cap, max_width))
+
+
+def choose_header_mode(content_width, current_mode="wide"):
+    """상단 헤더 가용 너비에 따라 wide / compact / tight 단계를 결정합니다(히스테리시스 적용)."""
+    cur = current_mode if current_mode in ("wide", "compact", "tight") else "wide"
+    if content_width is None or content_width <= 0:
+        return cur
+    if cur == "wide":
+        if content_width < 630:
+            return "tight"
+        if content_width < 880:
+            return "compact"
+        return "wide"
+    if cur == "compact":
+        if content_width >= 910:
+            return "wide"
+        if content_width < 630:
+            return "tight"
+        return "compact"
+    # cur == "tight"
+    if content_width >= 910:
+        return "wide"
+    if content_width >= 660:
+        return "compact"
+    return "tight"
+
+
+def choose_dashboard_stacked(avail_width, current_stacked=False):
+    """오늘의 업무 탭에서 진행률 패널을 아래(세로)로 내려 목록 너비를 확보할지 결정합니다."""
+    if avail_width is None or avail_width <= 0:
+        return bool(current_stacked)
+    return avail_width < (900 if current_stacked else 860)
+
+
+def choose_card_compact(avail_width, threshold=860, hysteresis=30, current_compact=False):
+    """카드형 목록(단계별 업무·반복 업무 등)이 2단 컴팩트 배치를 써야 하는지 결정합니다."""
+    if avail_width is None or avail_width <= 0:
+        return bool(current_compact)
+    limit = threshold + hysteresis if current_compact else threshold
+    return avail_width < limit
+
+
 # ───────────────────────── PySide6 우측 드로어 UI ─────────────────────────
 try:
-    from PySide6.QtCore import QBuffer, QIODevice, QObject, Qt, QTimer, Signal
-    from PySide6.QtGui import QImage, QPixmap
+    from PySide6.QtCore import QBuffer, QIODevice, QObject, QRectF, QSize, Qt, QTimer, Signal
+    from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
     from PySide6.QtWidgets import (
         QApplication,
         QFileDialog,
@@ -519,23 +590,84 @@ if _HAS_QT:
         "문서(PDF·XLSX·DOCX·CSV·TXT) 첨부를 통한 업무 자동 추출을 도와드립니다."
     )
 
+    def _make_paperclip_pixmap(color="#f0f0f0", size=15, scale=4):
+        """고해상도 클립 아이콘을 직접 그려 폰트/이모지 차이와 무관하게 선명하게 표시합니다."""
+        full = size * scale
+        pix = QPixmap(full, full)
+        pix.fill(Qt.transparent)
+        painter = QPainter(pix)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.translate(full * 0.5, full * 0.5)
+        painter.rotate(35)
+        painter.translate(-full * 0.5, -full * 0.5)
+        pen = QPen(QColor(color), full * 0.088, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        path = QPainterPath()
+        path.moveTo(full * 0.36, full * 0.28)
+        path.lineTo(full * 0.36, full * 0.72)
+        path.arcTo(QRectF(full * 0.36, full * 0.56, full * 0.32, full * 0.32), 180.0, 180.0)
+        path.lineTo(full * 0.68, full * 0.24)
+        path.arcTo(QRectF(full * 0.42, full * 0.11, full * 0.26, full * 0.26), 0.0, 180.0)
+        path.lineTo(full * 0.42, full * 0.64)
+        path.arcTo(QRectF(full * 0.42, full * 0.55, full * 0.18, full * 0.18), 180.0, 180.0)
+        path.lineTo(full * 0.60, full * 0.34)
+        painter.drawPath(path)
+        painter.end()
+        pix.setDevicePixelRatio(scale)
+        return pix
+
+    def _make_paperclip_icon(color="#f0f0f0", disabled_color="#777777", size=15):
+        icon = QIcon(_make_paperclip_pixmap(color, size=size))
+        icon.addPixmap(_make_paperclip_pixmap(disabled_color, size=size), QIcon.Disabled)
+        return icon
+
     class _OpenClawSignals(QObject):
         upload_done = Signal(object)
         chat_done = Signal(object)
         retry_done = Signal(object)
 
     class _OpenClawInput(QTextEdit):
-        """Enter 전송, Shift+Enter 줄바꿈, Ctrl+V 이미지/파일 붙여넣기를 지원하는 입력창."""
+        """Enter 전송, Shift+Enter 줄바꿈, Ctrl+V 이미지/파일 붙여넣기, 내용 기반 자동 높이를 지원하는 입력창."""
         submit_requested = Signal()
         paste_image = Signal(object, str)    # (bytes, filename)
         paste_files = Signal(list)           # [file_path, ...]
+        focus_changed = Signal(bool)
 
         def __init__(self, parent=None):
             super().__init__(parent)
+            self._min_h = 44
+            self._max_h = 120
             self.setAcceptRichText(False)
-            self.setPlaceholderText("업무 질문 또는 파일 첨부 (Ctrl+V / 드래그)")
-            self.setMinimumHeight(40)
-            self.setMaximumHeight(110)
+            self.setPlaceholderText("업무 질문을 입력하세요… (Enter 전송, Shift+Enter 줄바꿈)")
+            self.setFrameShape(QFrame.NoFrame)
+            self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            self.document().setDocumentMargin(4)
+            self.document().contentsChanged.connect(self._sync_height)
+            self.setFixedHeight(self._min_h)
+            QTimer.singleShot(0, self._sync_height)
+
+        def _sync_height(self):
+            vp_w = self.viewport().width()
+            if vp_w > 20:
+                self.document().setTextWidth(vp_w)
+            doc_h = int(self.document().size().height()) + 10
+            target = max(self._min_h, min(self._max_h, doc_h))
+            if self.height() != target:
+                self.setFixedHeight(target)
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            self._sync_height()
+
+        def focusInEvent(self, event):
+            super().focusInEvent(event)
+            self.focus_changed.emit(True)
+
+        def focusOutEvent(self, event):
+            super().focusOutEvent(event)
+            self.focus_changed.emit(False)
 
         def keyPressEvent(self, event):
             if event.key() in (Qt.Key_Return, Qt.Key_Enter):
@@ -602,7 +734,8 @@ if _HAS_QT:
             self._signals.retry_done.connect(self._on_retry_done)
 
             self.setObjectName("openclawDrawer")
-            self.setFixedWidth(400)
+            self.setMinimumWidth(320)
+            self.setMaximumWidth(540)
             self.setAcceptDrops(True)
             self._build_ui()
             self._apply_styles()
@@ -636,8 +769,9 @@ if _HAS_QT:
             self.clear_btn.clicked.connect(self.clear_chat)
             hlay.addWidget(self.clear_btn)
             self.close_btn = QPushButton("✕")
-            self.close_btn.setObjectName("ocHeadBtn")
-            self.close_btn.setFixedWidth(30)
+            self.close_btn.setObjectName("ocCloseBtn")
+            self.close_btn.setFixedSize(28, 28)
+            self.close_btn.setToolTip("AI 비서 닫기")
             self.close_btn.setCursor(Qt.PointingHandCursor)
             self.close_btn.clicked.connect(self._handle_close)
             hlay.addWidget(self.close_btn)
@@ -693,33 +827,66 @@ if _HAS_QT:
             self.status_hint.setVisible(False)
             clay.addWidget(self.status_hint)
 
-            row = QHBoxLayout()
-            row.setSpacing(6)
-            self.attach_btn = QPushButton("📎")
-            self.attach_btn.setObjectName("ocIconBtn")
-            self.attach_btn.setToolTip("이미지·문서 첨부 (드래그/Ctrl+V 가능)")
-            self.attach_btn.setFixedSize(36, 38)
-            self.attach_btn.setCursor(Qt.PointingHandCursor)
-            self.attach_btn.clicked.connect(self._pick_files)
-            row.addWidget(self.attach_btn, 0, Qt.AlignBottom)
+            self.input_box = QFrame()
+            self.input_box.setObjectName("ocInputBox")
+            box_lay = QVBoxLayout(self.input_box)
+            box_lay.setContentsMargins(8, 6, 8, 7)
+            box_lay.setSpacing(6)
 
             self.input_edit = _OpenClawInput()
             self.input_edit.setObjectName("ocInput")
             self.input_edit.submit_requested.connect(self._submit_chat)
             self.input_edit.paste_image.connect(self._upload_pasted_image)
             self.input_edit.paste_files.connect(self._upload_local_files)
-            row.addWidget(self.input_edit, 1)
+            self.input_edit.focus_changed.connect(self._set_input_focused)
+            box_lay.addWidget(self.input_edit)
+
+            sep = QFrame()
+            sep.setObjectName("ocComposerSep")
+            sep.setFixedHeight(1)
+            box_lay.addWidget(sep)
+
+            bar = QHBoxLayout()
+            bar.setContentsMargins(0, 0, 0, 0)
+            bar.setSpacing(8)
+            self.attach_btn = QPushButton(" 파일 첨부")
+            self.attach_btn.setObjectName("ocAttachBtn")
+            self.attach_btn.setIcon(_make_paperclip_icon())
+            self.attach_btn.setIconSize(QSize(15, 15))
+            self.attach_btn.setToolTip("이미지·문서 파일 선택 (드래그 앤 드롭 / Ctrl+V 붙여넣기 가능)")
+            self.attach_btn.setFixedHeight(32)
+            self.attach_btn.setCursor(Qt.PointingHandCursor)
+            self.attach_btn.clicked.connect(self._pick_files)
+            bar.addWidget(self.attach_btn)
+
+            self.drop_hint = QLabel("드래그 · Ctrl+V")
+            self.drop_hint.setObjectName("ocComposerHint")
+            bar.addWidget(self.drop_hint)
+            bar.addStretch(1)
 
             self.send_btn = QPushButton("전송")
-            self.send_btn.setObjectName("primary")
-            self.send_btn.setFixedSize(58, 38)
+            self.send_btn.setObjectName("ocSendBtn")
+            self.send_btn.setFixedHeight(32)
+            self.send_btn.setMinimumWidth(64)
             self.send_btn.setCursor(Qt.PointingHandCursor)
             self.send_btn.clicked.connect(self._submit_chat)
-            row.addWidget(self.send_btn, 0, Qt.AlignBottom)
-            clay.addLayout(row)
+            bar.addWidget(self.send_btn)
+            box_lay.addLayout(bar)
+
+            clay.addWidget(self.input_box)
             root.addWidget(composer)
 
             self._append_bubble("assistant", WELCOME_TEXT)
+
+        def _set_input_focused(self, focused):
+            self.input_box.setProperty("focused", "true" if focused else "false")
+            self.input_box.style().unpolish(self.input_box)
+            self.input_box.style().polish(self.input_box)
+
+        def resizeEvent(self, event):
+            super().resizeEvent(event)
+            if hasattr(self, "drop_hint"):
+                self.drop_hint.setVisible(self.width() >= 340)
 
         def _apply_styles(self):
             self.setStyleSheet("""
@@ -754,12 +921,26 @@ if _HAS_QT:
                     color: #cccccc;
                     border: 1px solid #383838;
                     border-radius: 7px;
-                    padding: 4px 9px;
+                    padding: 4px 10px;
                     font-size: 8.5pt;
                     font-weight: 600;
                 }
                 QPushButton#ocHeadBtn:hover {
                     background: #333333;
+                    color: #ffffff;
+                }
+                QPushButton#ocCloseBtn {
+                    background: #262626;
+                    color: #cccccc;
+                    border: 1px solid #383838;
+                    border-radius: 7px;
+                    padding: 0px;
+                    font-size: 9.5pt;
+                    font-weight: 700;
+                }
+                QPushButton#ocCloseBtn:hover {
+                    background: #3a2a2a;
+                    border-color: #6b3d3d;
                     color: #ffffff;
                 }
                 QFrame#ocBanner {
@@ -822,31 +1003,92 @@ if _HAS_QT:
                     background: #171717;
                     border-top: 1px solid #2e2e2e;
                 }
+                QFrame#ocInputBox {
+                    background: #232323;
+                    border: 1px solid #3d3d3d;
+                    border-radius: 12px;
+                }
+                QFrame#ocInputBox[focused="true"] {
+                    border: 1px solid #F5C542;
+                }
+                QFrame#ocComposerSep {
+                    background: #2f2f2f;
+                    border: none;
+                }
                 QFrame#ocAttChip {
                     background: #262626;
                     border: 1px solid #3c3c3c;
                     border-radius: 8px;
                 }
-                QPushButton#ocIconBtn {
-                    background: #262626;
-                    border: 1px solid #3c3c3c;
-                    border-radius: 8px;
-                    font-size: 12pt;
+                QPushButton#ocChipCloseBtn {
+                    background: #303030;
+                    color: #cccccc;
+                    border: 1px solid #444444;
+                    border-radius: 6px;
+                    padding: 0px;
+                    font-size: 9.5pt;
+                    font-weight: 700;
                 }
-                QPushButton#ocIconBtn:hover {
-                    background: #343434;
+                QPushButton#ocChipCloseBtn:hover {
+                    background: #4a2a2a;
+                    border-color: #7c3f3f;
+                    color: #ffffff;
+                }
+                QPushButton#ocAttachBtn {
+                    background: #2e2e2e;
+                    color: #f0f0f0;
+                    border: 1px solid #454545;
+                    border-radius: 8px;
+                    padding: 0px 11px;
+                    font-size: 9pt;
+                    font-weight: 700;
+                }
+                QPushButton#ocAttachBtn:hover {
+                    background: #383324;
                     border-color: #F5C542;
+                    color: #F5C542;
+                }
+                QPushButton#ocAttachBtn:pressed {
+                    background: #2a261c;
+                }
+                QPushButton#ocAttachBtn:disabled {
+                    background: #252525;
+                    color: #777777;
+                    border-color: #323232;
+                }
+                QPushButton#ocSendBtn {
+                    background: #F5C542;
+                    color: #1a1a1a;
+                    border: none;
+                    border-radius: 8px;
+                    padding: 0px 16px;
+                    font-size: 9.5pt;
+                    font-weight: 800;
+                }
+                QPushButton#ocSendBtn:hover {
+                    background: #ffd35c;
+                }
+                QPushButton#ocSendBtn:pressed {
+                    background: #d9ab32;
+                }
+                QPushButton#ocSendBtn:disabled {
+                    background: #3a3a3a;
+                    color: #8a8a8a;
+                }
+                QLabel#ocComposerHint {
+                    color: #787878;
+                    font-size: 8pt;
                 }
                 QTextEdit#ocInput {
-                    background: #242424;
+                    background: transparent;
                     color: #f0f0f0;
-                    border: 1px solid #3d3d3d;
-                    border-radius: 8px;
-                    padding: 6px 8px;
+                    border: none;
+                    border-radius: 0px;
+                    padding: 2px 2px;
                     font-size: 9.5pt;
                 }
                 QTextEdit#ocInput:focus {
-                    border-color: #F5C542;
+                    border: none;
                 }
                 QLabel#ocHint {
                     color: #F5C542;
@@ -901,6 +1143,7 @@ if _HAS_QT:
 
             bubble = QFrame()
             bubble.setObjectName("ocBubbleUser" if role == "user" else "ocBubbleAssistant")
+            bubble.setMinimumWidth(0)
             bubble.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
             blay = QVBoxLayout(bubble)
             blay.setContentsMargins(11, 9, 11, 9)
@@ -908,6 +1151,7 @@ if _HAS_QT:
 
             lbl = QLabel(text)
             lbl.setObjectName("ocBubbleText")
+            lbl.setMinimumWidth(0)
             lbl.setWordWrap(True)
             lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
             blay.addWidget(lbl)
@@ -969,6 +1213,7 @@ if _HAS_QT:
                 desc = f"{title}: {item.get('error') or '오류가 발생했습니다.'}"
             body = QLabel(desc)
             body.setObjectName("ocBubbleText")
+            body.setMinimumWidth(0)
             body.setWordWrap(True)
             body.setTextInteractionFlags(Qt.TextSelectableByMouse)
             lay.addWidget(body)
@@ -1060,10 +1305,12 @@ if _HAS_QT:
                 kb = max(1, round(int(att.get("size") or 0) / 1024))
                 name_lbl = QLabel(f"{att.get('name', '파일')} ({kb}KB)")
                 name_lbl.setObjectName("ocBubbleText")
+                name_lbl.setMinimumWidth(0)
                 clay.addWidget(name_lbl, 1)
                 rm = QPushButton("×")
-                rm.setObjectName("ocHeadBtn")
+                rm.setObjectName("ocChipCloseBtn")
                 rm.setFixedSize(22, 22)
+                rm.setToolTip("첨부 제거")
                 rm.setCursor(Qt.PointingHandCursor)
                 rm.clicked.connect(lambda _=False, i=idx: self._remove_att(i))
                 clay.addWidget(rm)
