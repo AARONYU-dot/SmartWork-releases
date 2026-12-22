@@ -37,6 +37,7 @@ TASK_FIELDS = ["title", "detail", "category", "frequency", "weekday", "monthday"
 DAILY_FIELDS = ["due_date", "title", "detail", "category", "due_time", "reminder_interval",
                 "reminder_until", "status", "completed_at", "end_date", "carry_over"]
 OCC_FIELDS = ["status", "completed_at"]
+MEMO_FIELDS = ["title", "body", "pinned", "edited_at"]
 
 
 # ───────────────────────── 시간 변환 ─────────────────────────
@@ -106,6 +107,10 @@ _STAGE_TABLES = ("stage_tasks", "task_stage_sets", "task_stages", "stage_substep
 def _has_stage_tables(con):
     names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     return all(t in names for t in _STAGE_TABLES)
+
+
+def _has_memo_table(con):
+    return bool(con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='memo'").fetchone())
 
 
 def _bool(value):
@@ -265,6 +270,16 @@ def ensure_sync_schema(con):
         WHEN OLD.dirty = 0 AND NEW.dirty = 0
         BEGIN UPDATE occurrences SET dirty = 1 WHERE id = NEW.id; END""")
 
+    # 메모(memo): 로컬에서 고치면 dirty=1, 지우면 sync_deletes 로 서버에 삭제를 전달합니다.
+    if _has_memo_table(con):
+        con.execute("DROP TRIGGER IF EXISTS memo_sync_upd")
+        con.execute("""CREATE TRIGGER memo_sync_upd AFTER UPDATE OF title, body, pinned, edited_at ON memo
+            WHEN OLD.dirty = 0 AND NEW.dirty = 0
+            BEGIN UPDATE memo SET dirty = 1 WHERE id = NEW.id; END""")
+        con.execute("DROP TRIGGER IF EXISTS memo_sync_del")
+        con.execute("""CREATE TRIGGER memo_sync_del AFTER DELETE ON memo
+            BEGIN INSERT OR REPLACE INTO sync_deletes(tbl, uuid) VALUES('memo', OLD.id); END""")
+
     # 처음 한 번: 종료일/휴일 알림 설정이 있는 기존 업무를 서버에 올리도록 표시
     if meta_get(con, "ext_fields_done") != "1":
         con.execute("UPDATE tasks SET dirty=1 WHERE COALESCE(end_date,'')<>'' OR holiday_alert=1")
@@ -312,6 +327,11 @@ def has_pending_changes(con):
             return True
     except Exception:
         pass
+    try:
+        if con.execute("SELECT 1 FROM memo WHERE dirty=1 LIMIT 1").fetchone():
+            return True
+    except Exception:
+        pass
     return False
 
 
@@ -322,6 +342,10 @@ def reset_for_new_account(con):
     con.execute("UPDATE occurrences SET dirty = CASE WHEN status='완료' THEN 1 ELSE 0 END")
     try:
         con.execute("UPDATE categories SET dirty=1")
+    except Exception:
+        pass
+    try:
+        con.execute("UPDATE memo SET dirty=1")
     except Exception:
         pass
     con.execute("DELETE FROM sync_deletes")
@@ -341,7 +365,7 @@ def wipe_local_data(con):
         pass
     names = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
     for table in ("stage_tasks", "task_stage_sets", "task_stages", "stage_substeps", "stage_attachments",
-                  "stage_history", "stage_active_notifications"):
+                  "stage_history", "stage_active_notifications", "memo"):
         if table in names:
             con.execute(f"DELETE FROM {table}")
     # 위 삭제로 생긴 삭제 기록이 새 계정 서버에 전달되지 않도록 마지막에 비웁니다.
@@ -917,6 +941,72 @@ class SyncEngine:
                 count += 1
         return count
 
+    # --- 메모 (memo) ---
+    @staticmethod
+    def _memo_to_remote(row):
+        return {
+            "id": row["id"], "title": _text(row["title"]), "body": _text(row["body"]),
+            "pinned": bool(row["pinned"]),
+            "edited_at": local_to_remote_ts(row["edited_at"]) or datetime.now(timezone.utc).isoformat(),
+            "created_at": local_to_remote_ts(row["created_at"]) or datetime.now(timezone.utc).isoformat(),
+            "deleted": False,
+        }
+
+    @staticmethod
+    def _memo_from_remote(r):
+        edited = remote_to_local_ts(r.get("edited_at") or r.get("updated_at") or r.get("created_at"))
+        created = remote_to_local_ts(r.get("created_at"))
+        if not edited:
+            edited = created or datetime.now().isoformat(timespec="seconds")
+        if not created:
+            created = edited
+        return {"title": _text(r.get("title")), "body": _text(r.get("body")),
+                "pinned": 1 if _bool(r.get("pinned")) else 0, "edited_at": edited, "created_at": created}
+
+    def _pull_memos(self, con):
+        rows = self._fetch(con, "memo")
+        pulled = 0
+        for r in rows:
+            mid = str(r["id"])
+            # 이 PC에서 지운 메모가 아직 서버에 삭제로 전달되기 전이면, 내려받아 되살리지 않습니다.
+            if con.execute("SELECT 1 FROM sync_deletes WHERE tbl='memo' AND uuid=?", (mid,)).fetchone():
+                continue
+            local = con.execute("SELECT * FROM memo WHERE id=?", (mid,)).fetchone()
+            if r.get("deleted"):
+                if local:
+                    con.execute("DELETE FROM memo WHERE id=?", (mid,))
+                    con.execute("DELETE FROM sync_deletes WHERE tbl='memo' AND uuid=?", (mid,))
+                    pulled += 1
+                continue
+            values = self._memo_from_remote(r)
+            if local:
+                if local["dirty"]:
+                    continue        # 이 PC에서 먼저 바꾼 내용이 우선: 올리기 단계에서 서버에 반영
+                if (local["title"], local["body"], int(local["pinned"] or 0), local["edited_at"]) != (
+                        values["title"], values["body"], values["pinned"], values["edited_at"]):
+                    con.execute("UPDATE memo SET title=?, body=?, pinned=?, edited_at=? WHERE id=?",
+                                (values["title"], values["body"], values["pinned"], values["edited_at"], mid))
+                    con.execute("UPDATE memo SET dirty=0 WHERE id=?", (mid,))
+                    pulled += 1
+                continue
+            con.execute("INSERT INTO memo(id, title, body, pinned, created_at, edited_at, dirty) "
+                        "VALUES(?,?,?,?,?,?,0)",
+                        (mid, values["title"], values["body"], values["pinned"], values["created_at"], values["edited_at"]))
+            pulled += 1
+        self._advance_cursor(con, "memo", rows)
+        return pulled
+
+    def _push_memos(self, con):
+        rows = con.execute("SELECT * FROM memo WHERE dirty=1").fetchall()
+        if not rows:
+            return 0
+        self.remote.upsert("memo", [self._memo_to_remote(r) for r in rows], "id")
+        for r in rows:
+            con.execute("UPDATE memo SET dirty=0 WHERE id=? AND dirty=1 AND title IS ? AND body IS ? "
+                        "AND pinned IS ? AND edited_at IS ?",
+                        (r["id"], r["title"], r["body"], r["pinned"], r["edited_at"]))
+        return len(rows)
+
     # --- 실행 ---
     def sync(self):
         """한 번 동기화합니다. 결과 요약(dict)을 돌려주고, 실패하면 SyncError 를 던집니다."""
@@ -959,6 +1049,15 @@ class SyncEngine:
                 except SyncError as exc:      # 서버가 아직 단계별 업무를 모르는 옛 버전이어도 나머지 동기화는 계속
                     self.log(f"단계별 업무 내려받기 건너뜀: {exc}")
                 con.commit()
+            has_memo = _has_memo_table(con)
+            if has_memo:
+                try:
+                    stats["pulled"] += self._pull_memos(con)
+                except SyncAuthError:
+                    raise
+                except SyncError as exc:      # 서버가 아직 메모를 모르는 옛 버전이어도 나머지 동기화는 계속
+                    self.log(f"메모 내려받기 건너뜀: {exc}")
+                con.commit()
             # 2) 로컬 변경 올리기 (회차는 업무가 서버에 있어야 하므로 마지막)
             stats["pushed"] += self._push_deletes(con)
             stats["pushed"] += self._push_simple(con, "tasks", TASK_FIELDS, self._task_to_remote)
@@ -982,6 +1081,14 @@ class SyncEngine:
                     raise
                 except SyncError as exc:
                     self.log(f"단계별 업무 올리기 건너뜀: {exc}")
+                con.commit()
+            if has_memo:
+                try:
+                    stats["pushed"] += self._push_memos(con)
+                except SyncAuthError:
+                    raise
+                except SyncError as exc:
+                    self.log(f"메모 올리기 건너뜀: {exc}")
                 con.commit()
             return stats
         except Exception:

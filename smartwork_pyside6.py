@@ -23,7 +23,7 @@ from html import escape as html_escape
 from PySide6.QtCore import Signal, Qt, QTimer, QDate, QRectF, QPointF, QSize, QItemSelection, QItemSelectionModel, QRect, QObject, QEvent, QPoint, QUrl
 from PySide6.QtCore import QAbstractAnimation, QEasingCurve, QParallelAnimationGroup, QPropertyAnimation, QVariantAnimation
 from PySide6.QtNetwork import QLocalServer, QLocalSocket, QAbstractSocket
-from PySide6.QtGui import QPainterPath, QPen, QAction, QIcon, QPixmap, QPainter, QColor, QFont, QImage, QRegion, QFontMetrics, QCursor, QDesktopServices
+from PySide6.QtGui import QPainterPath, QPen, QAction, QIcon, QPixmap, QPainter, QColor, QFont, QImage, QRegion, QFontMetrics, QCursor, QDesktopServices, QShortcut, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QBoxLayout, QFormLayout,
     QLabel, QPushButton, QLineEdit, QTextEdit, QComboBox, QCheckBox,
@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.5"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.6"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -197,6 +197,8 @@ _sync_settings_lock = threading.Lock()
 # 레이어마다 업무 DB 파일과 온라인 동기화 계정(캘린더)이 따로입니다.
 # 기본 레이어는 예전과 같은 smartwork.db / 'sync' 설정을 그대로 씁니다.
 DEFAULT_LAYER_ID = "default"
+DEFAULT_LAYER_NAME = "회사"        # 기본 레이어 표시 이름
+LEGACY_DEFAULT_LAYER_NAME = "기본"   # 예전 기본 레이어 이름 (불러올 때 '회사'로 옮깁니다)
 LAYER_COLORS = ["#F5C542", "#5ED08A", "#5AA9FF", "#FF7A8A", "#B58CFF", "#FFA64D", "#4FD1C5", "#E78BD0"]
 MAX_LAYERS = 12
 BASE_DB_PATH = DB_PATH
@@ -286,7 +288,7 @@ def connect_db_at(path):
 def load_layers():
     """저장된 레이어 목록 [{'id','name','color'}]. 기본 레이어는 항상 맨 앞에 있습니다."""
     raw = load_ui_settings().get("layers")
-    layers, seen = [], set()
+    layers, seen, migrated = [], set(), False
     if isinstance(raw, list):
         for item in raw:
             if not isinstance(item, dict):
@@ -295,14 +297,24 @@ def load_layers():
             if not lid or lid in seen:
                 continue
             seen.add(lid)
-            name = clean_layer_name(item.get("name")) or ("기본" if lid == DEFAULT_LAYER_ID else "레이어")
+            name = clean_layer_name(item.get("name")) or (DEFAULT_LAYER_NAME if lid == DEFAULT_LAYER_ID else "레이어")
             color = item.get("color") if _valid_color(item.get("color")) else LAYER_COLORS[len(layers) % len(LAYER_COLORS)]
             layers.append({"id": lid, "name": name, "color": str(color)})
     default = next((l for l in layers if l["id"] == DEFAULT_LAYER_ID), None)
     if default is None:
-        default = {"id": DEFAULT_LAYER_ID, "name": "기본", "color": LAYER_COLORS[0]}
+        default = {"id": DEFAULT_LAYER_ID, "name": DEFAULT_LAYER_NAME, "color": LAYER_COLORS[0]}
+    elif default["name"] == LEGACY_DEFAULT_LAYER_NAME:
+        # 예전 기본 레이어 이름('기본')을 '회사'로 옮깁니다. 사용자가 다른 이름으로 바꾼 경우는 그대로 둡니다.
+        default["name"] = DEFAULT_LAYER_NAME
+        migrated = True
     layers = [default] + [l for l in layers if l["id"] != DEFAULT_LAYER_ID]
-    return layers[:MAX_LAYERS]
+    layers = layers[:MAX_LAYERS]
+    if migrated:
+        try:
+            save_layers(layers)
+        except Exception as exc:
+            log_error(f"기본 레이어 이름 옮기기 저장 오류: {type(exc).__name__}: {exc}")
+    return layers
 
 
 def save_layers(layers):
@@ -589,6 +601,15 @@ def init_db():
             pos_y INTEGER,
             created_at TEXT NOT NULL,
             PRIMARY KEY (task_kind, task_id)
+        );
+        CREATE TABLE IF NOT EXISTS memo (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            body TEXT NOT NULL DEFAULT '',
+            pinned INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL,
+            edited_at TEXT NOT NULL,
+            dirty INTEGER NOT NULL DEFAULT 1
         );
         """)
         # 기존 데이터베이스에도 재알림 설정 열을 추가합니다.
@@ -2663,13 +2684,15 @@ NAV_ITEMS = [
     ("◎", "업무 검색"),
     ("▣", "단계별 업무 관리"),
     ("⟳", "온라인 동기화"),
+    ("✎", "메모"),
 ]
 PAGE_CALENDAR, PAGE_TODAY, PAGE_DAILY, PAGE_TASKS = 0, 1, 2, 3
 PAGE_SEARCH = 4
 PAGE_SYNC = 5
 PAGE_STAGES = 6
 PAGE_STAGE_TASKS = 6
-NAV_PAGES = [PAGE_CALENDAR, PAGE_TODAY, PAGE_DAILY, PAGE_TASKS, PAGE_SEARCH, PAGE_STAGES, PAGE_SYNC]
+PAGE_MEMO = 7
+NAV_PAGES = [PAGE_CALENDAR, PAGE_TODAY, PAGE_DAILY, PAGE_TASKS, PAGE_SEARCH, PAGE_STAGES, PAGE_SYNC, PAGE_MEMO]
 
 
 def rgba(hex_color, alpha):
@@ -4175,7 +4198,7 @@ class LayerSelector(QPushButton):
     def __init__(self, on_choose, on_add, on_manage, parent=None):
         super().__init__(parent)
         self.on_choose, self.on_add, self.on_manage = on_choose, on_add, on_manage
-        self._layers = [{"id": DEFAULT_LAYER_ID, "name": "기본", "color": LAYER_COLORS[0]}]
+        self._layers = [{"id": DEFAULT_LAYER_ID, "name": DEFAULT_LAYER_NAME, "color": LAYER_COLORS[0]}]
         self._infos = {}
         self._active = DEFAULT_LAYER_ID
         self._popup = None
@@ -6250,6 +6273,222 @@ class StageTaskCard(QFrame):
                 lay.addWidget(b)
 
 
+def memo_time_text(value):
+    """메모의 수정/생성 시각(로컬 ISO 문자열)을 웹과 같은 '오늘 HH:MM' 모양으로 보여줍니다."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone().replace(tzinfo=None)
+    except ValueError:
+        return text
+    now = datetime.now()
+    hm = f"{dt.hour:02d}:{dt.minute:02d}"
+    if dt.date() == now.date():
+        return f"오늘 {hm}"
+    if dt.year == now.year:
+        return f"{dt.month}월 {dt.day}일 {hm}"
+    return f"{dt.year}. {dt.month}. {dt.day}. {hm}"
+
+
+class MemoClickArea(QFrame):
+    """메모 카드에서 제목·미리보기 부분. 누르면 메모 편집 창을 엽니다."""
+
+    def __init__(self, memo_id, on_open, parent=None):
+        super().__init__(parent)
+        self.memo_id = str(memo_id)
+        self.on_open = on_open
+        self.setObjectName("plain")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self.on_open is not None:
+            try:
+                self.on_open(self.memo_id)
+            except Exception as exc:
+                log_error(f"메모 열기 오류: {type(exc).__name__}: {exc}")
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
+class MemoCard(QFrame):
+    """메모 목록의 한 줄 카드: 핀 버튼 / 제목·본문 미리보기·수정 시각."""
+
+    def __init__(self, memo, on_open, on_pin, parent=None):
+        super().__init__(parent)
+        self.memo_id = str(memo["id"])
+        self.setObjectName("taskRow")
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        pinned = bool(memo["pinned"])
+        row = QHBoxLayout(self)
+        row.setContentsMargins(12, 10, 14, 10)
+        row.setSpacing(10)
+        pin_btn = QPushButton("📌" if pinned else "📍")
+        pin_btn.setCursor(Qt.PointingHandCursor)
+        pin_btn.setFixedSize(34, 34)
+        pin_btn.setToolTip("고정 해제" if pinned else "위에 고정")
+        pin_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: 1px solid transparent; border-radius: 8px;"
+            " font-size: 13pt; padding: 0px; }"
+            "QPushButton:hover { background: #3a3a3a; border-color: #5a5a5a; }")
+        pin_btn.clicked.connect(lambda _=False: on_pin(self.memo_id))
+        row.addWidget(pin_btn, 0, Qt.AlignTop)
+
+        main = MemoClickArea(self.memo_id, on_open)
+        main.setToolTip("클릭하면 메모를 수정합니다")
+        box = QVBoxLayout(main)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(3)
+        title_text = str(memo["title"] or "").strip()
+        title = QLabel(title_text or "제목 없는 메모")
+        title.setWordWrap(True)
+        title.setStyleSheet(
+            "font-size: 11pt; font-weight: 700; background: transparent; "
+            + ("color: #ffffff;" if title_text else "color: #8a8a8a; font-style: italic;"))
+        box.addWidget(title)
+        body_text = str(memo["body"] or "").strip()
+        if body_text:
+            lines = body_text.splitlines()
+            preview = "\n".join(lines[:3])
+            if len(lines) > 3 or len(preview) > 260:
+                preview = preview[:260].rstrip() + "…"
+            preview_label = QLabel(preview)
+            preview_label.setWordWrap(True)
+            preview_label.setStyleSheet("font-size: 9.5pt; color: #c8c8c8; background: transparent;")
+            box.addWidget(preview_label)
+        meta_parts = [memo_time_text(memo["edited_at"]), "고정됨" if pinned else ""]
+        meta_text = " · ".join(p for p in meta_parts if p)
+        meta = ElideLabel(meta_text)
+        meta.setToolTip(meta_text)
+        meta.setStyleSheet("font-size: 8.5pt; color: #8a8a8a; background: transparent;")
+        box.addWidget(meta)
+        row.addWidget(main, 1)
+
+
+class MemoDialog(QDialog):
+    """메모 새로 쓰기 / 편집 창. 제목·내용·위에 고정, 기존 메모는 삭제할 수 있습니다."""
+
+    def __init__(self, parent=None, memo=None):
+        super().__init__(parent)
+        self.memo = memo
+        self.deleted = False
+        self._values = None
+        self.setWindowTitle("메모 수정" if memo else "새 메모")
+        self.setMinimumSize(560, 520)
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 16)
+        root.setSpacing(10)
+
+        heading = QLabel("메모 수정" if memo else "새 메모")
+        heading.setObjectName("panelTitle")
+        root.addWidget(heading)
+
+        title_label = QLabel("제목")
+        title_label.setObjectName("dlgLabel")
+        root.addWidget(title_label)
+        self.title_edit = QLineEdit()
+        self.title_edit.setMaxLength(200)
+        self.title_edit.setPlaceholderText("제목 (선택)")
+        if memo:
+            self.title_edit.setText(str(memo["title"] or ""))
+        root.addWidget(self.title_edit)
+
+        body_label = QLabel("내용")
+        body_label.setObjectName("dlgLabel")
+        root.addWidget(body_label)
+        self.body_edit = QTextEdit()
+        self.body_edit.setAcceptRichText(False)
+        self.body_edit.setPlaceholderText("메모를 입력하세요")
+        if memo:
+            self.body_edit.setPlainText(str(memo["body"] or ""))
+        root.addWidget(self.body_edit, 1)
+
+        self.pin_check = QCheckBox("📌 위에 고정")
+        self.pin_check.setChecked(bool(memo["pinned"]) if memo else False)
+        root.addWidget(self.pin_check)
+
+        hint_parts = []
+        if memo:
+            hint_parts.append(f"마지막 수정 {memo_time_text(memo['edited_at'])}")
+        hint_parts.append("Ctrl+Enter로 저장")
+        hint = QLabel(" · ".join(hint_parts))
+        hint.setObjectName("hintLabel")
+        root.addWidget(hint)
+
+        self.err_label = QLabel("")
+        self.err_label.setStyleSheet("color: #ff8a8a; font-size: 9.5pt; background: transparent;")
+        self.err_label.setWordWrap(True)
+        self.err_label.hide()
+        root.addWidget(self.err_label)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        if memo:
+            delete_btn = QPushButton("삭제")
+            delete_btn.setObjectName("danger")
+            delete_btn.setAutoDefault(False)
+            delete_btn.clicked.connect(self._delete)
+            buttons.addWidget(delete_btn)
+        buttons.addStretch(1)
+        cancel_btn = QPushButton("취소")
+        cancel_btn.setAutoDefault(False)
+        cancel_btn.clicked.connect(self.reject)
+        save_btn = QPushButton("저장")
+        save_btn.setObjectName("primary")
+        save_btn.setAutoDefault(False)
+        save_btn.clicked.connect(self._save)
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(save_btn)
+        root.addLayout(buttons)
+
+        shortcut = QShortcut(QKeySequence("Ctrl+Return"), self)
+        shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        shortcut.activated.connect(self._save)
+        if memo:
+            self.body_edit.setFocus()
+        else:
+            self.title_edit.setFocus()
+
+    def values(self):
+        return dict(self._values or {})
+
+    def _save(self):
+        title = self.title_edit.text().strip()
+        body = self.body_edit.toPlainText()
+        if len(body) > 20000:
+            body = body[:20000]
+        if not title and not body.strip():
+            self.err_label.setText("제목이나 내용을 입력해 주세요.")
+            self.err_label.show()
+            self.title_edit.setFocus()
+            return
+        self._values = {"title": title, "body": body, "pinned": 1 if self.pin_check.isChecked() else 0}
+        self.accept()
+
+    def _delete(self):
+        if not self.memo:
+            return
+        answer = QMessageBox.question(
+            self, "메모 삭제", "이 메모를 삭제할까요?\n삭제한 메모는 되돌릴 수 없습니다.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        try:
+            with db_session() as con:
+                con.execute("DELETE FROM memo WHERE id=?", (str(self.memo["id"]),))
+        except Exception as exc:
+            log_error(f"메모 삭제 오류: {type(exc).__name__}: {exc}")
+            self.err_label.setText(f"메모를 삭제하지 못했습니다: {exc}")
+            self.err_label.show()
+            return
+        self.deleted = True
+        self.accept()
+
+
 class SmartWorkManager(QMainWindow):
     sync_finished = Signal(object)   # 동기화/로그인 스레드 → 화면(메인 스레드) 전달용
 
@@ -6460,8 +6699,9 @@ class SmartWorkManager(QMainWindow):
         self.stages_tab = QWidget()
         self.stage_tasks_tab = QWidget()
         self.stage_management_tab = QWidget()
+        self.memo_tab = QWidget()
         for page in (self.calendar_tab, self.dashboard_tab, self.daily_tab, self.tasks_tab,
-                     self.search_tab, self.sync_tab, self.stage_management_tab):
+                     self.search_tab, self.sync_tab, self.stage_management_tab, self.memo_tab):
             page.setObjectName("page")
             self.stack.addWidget(page)
         self._build_calendar()
@@ -6472,6 +6712,7 @@ class SmartWorkManager(QMainWindow):
         self._build_sync_tab()
         self._build_stages_page()
         self._build_stage_tasks_page()
+        self._build_memo()
         stage_tabs = QTabWidget()
         stage_tabs.addTab(self.stage_tasks_tab, "단계별 업무")
         stage_tabs.addTab(self.stages_tab, "단계 템플릿 관리")
@@ -6507,7 +6748,7 @@ class SmartWorkManager(QMainWindow):
         if sw_openclaw is not None:
             self.openclaw_drawer = sw_openclaw.OpenClawDrawer(
                 get_remote=lambda: self.sync_remote,
-                get_layer_info=lambda: (ACTIVE_LAYER_ID, self.layer_name(ACTIVE_LAYER_ID) or "기본"),
+                get_layer_info=lambda: (ACTIVE_LAYER_ID, self.layer_name(ACTIVE_LAYER_ID) or DEFAULT_LAYER_NAME),
                 get_db_connector=lambda lid: (lambda _p=layer_db_path(lid): connect_db_at(_p)),
                 on_tasks_changed=self._on_openclaw_tasks_changed,
                 on_open_sync=lambda: self.go_page(PAGE_SYNC),
@@ -6844,6 +7085,8 @@ class SmartWorkManager(QMainWindow):
             self.clear_task_form()
             self.clear_daily_form()
             self.refresh_category_widgets()
+            if hasattr(self, "memo_search_edit"):
+                self.memo_search_edit.clear()
         except Exception as exc:
             log_error(f"레이어 전환 중 입력칸 정리 오류: {type(exc).__name__}: {exc}")
         self.refresh_all()
@@ -7118,7 +7361,7 @@ class SmartWorkManager(QMainWindow):
         self.sync_password_edit.clear()
 
     def _update_sync_ui(self):
-        layer_name = self.layer_name(ACTIVE_LAYER_ID) or "기본"
+        layer_name = self.layer_name(ACTIVE_LAYER_ID) or DEFAULT_LAYER_NAME
         if hasattr(self, "sync_layer_label"):
             self.sync_layer_label.setText(
                 f"현재 레이어: {layer_name} · 이 로그인과 동기화는 이 레이어에만 적용됩니다. "
@@ -7395,7 +7638,7 @@ class SmartWorkManager(QMainWindow):
         self.nav_buttons[nav_index].setChecked(True)
         if index == PAGE_CALENDAR:
             QTimer.singleShot(0, self._update_calendar_layout)
-        elif index == PAGE_DASHBOARD:
+        elif index == PAGE_TODAY:
             QTimer.singleShot(0, self._update_dashboard_layout)
         elif index == PAGE_TASKS:
             QTimer.singleShot(0, self._update_responsive_cards)
@@ -7410,6 +7653,9 @@ class SmartWorkManager(QMainWindow):
             self.refresh_search()
             self.search_edit.setFocus()
             self.search_edit.selectAll()
+        if index == PAGE_MEMO:
+            self.refresh_memos()
+            QTimer.singleShot(0, self.memo_search_edit.setFocus)
 
     # ---- 분류 선택 목록 ----
     def _make_category_row(self, title_edit, combo):
@@ -9574,6 +9820,112 @@ class SmartWorkManager(QMainWindow):
         self.refresh_all()  # 최신 내용으로 목록을 맞춘 뒤 해당 카드로 이동
         cards.pick(task_id)
 
+    # ---------------- 메모 ----------------
+    def _build_memo(self):
+        layout = QVBoxLayout(self.memo_tab)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        bar = QHBoxLayout()
+        bar.setSpacing(10)
+        self.memo_search_edit = QLineEdit()
+        self.memo_search_edit.setPlaceholderText("메모 검색 (제목·내용, 띄어쓰기는 상관없이 찾아요)")
+        self.memo_search_edit.setClearButtonEnabled(True)
+        bar.addWidget(self.memo_search_edit, 1)
+        add_btn = QPushButton("＋  새 메모")
+        add_btn.setObjectName("primary")
+        add_btn.setCursor(Qt.PointingHandCursor)
+        add_btn.setToolTip("새 메모 쓰기")
+        add_btn.clicked.connect(lambda _=False: self.open_memo_dialog())
+        bar.addWidget(add_btn)
+        bar.addSpacing(TABLE_SCROLL_GAP + TABLE_SCROLL_WIDTH)   # 카드 목록 오른쪽 스크롤바와 맞춤
+        layout.addLayout(bar)
+
+        self.memo_info_label = QLabel("")
+        self.memo_info_label.setObjectName("hintLabel")
+        layout.addWidget(self.memo_info_label)
+
+        self.memo_cards = CardList()
+        layout.addWidget(self.memo_cards, 1)
+
+        self._memo_timer = QTimer(self)
+        self._memo_timer.setSingleShot(True)
+        self._memo_timer.setInterval(150)
+        self._memo_timer.timeout.connect(self.refresh_memos)
+        self.memo_search_edit.textChanged.connect(lambda *_a: self._memo_timer.start())
+        self.refresh_memos()
+
+    def refresh_memos(self):
+        if not hasattr(self, "memo_cards"):
+            return
+        self._memo_timer.stop()
+        query = self.memo_search_edit.text()
+        try:
+            with db_session() as con:
+                rows = [dict(r) for r in con.execute(
+                    "SELECT id, title, body, pinned, created_at, edited_at FROM memo "
+                    "ORDER BY pinned DESC, edited_at DESC, created_at DESC").fetchall()]
+        except Exception as exc:
+            log_error(f"메모 목록 오류: {type(exc).__name__}: {exc}")
+            return
+        q = query.strip()
+        pinned = sum(1 for r in rows if r["pinned"])
+        shown = [r for r in rows if not q or task_matches_query(q, [r.get("title") or "", r.get("body") or ""])]
+        if rows:
+            info = f"메모 {len(rows)}개"
+            if pinned:
+                info += f" · 고정 {pinned}개"
+            if q:
+                info += f" · 검색 결과 {len(shown)}개"
+        else:
+            info = "검색 결과가 없습니다." if q else "저장된 메모가 없습니다."
+        self.memo_info_label.setText(info)
+        if shown:
+            empty_text = ""
+        elif rows:
+            empty_text = "검색 결과가 없습니다.\n다른 검색어로 찾아보세요."
+        else:
+            empty_text = "저장된 메모가 없습니다.\n오른쪽 위 [＋ 새 메모]로 첫 메모를 적어 보세요."
+        cards = [(str(r["id"]), MemoCard(r, on_open=self.open_memo_dialog, on_pin=self.toggle_memo_pin))
+                 for r in shown]
+        self.memo_cards.set_cards(cards, empty_text)
+
+    def open_memo_dialog(self, memo_id=None):
+        memo_id = str(memo_id) if memo_id else None
+        memo = None
+        if memo_id:
+            with db_session() as con:
+                memo = con.execute("SELECT * FROM memo WHERE id=?", (memo_id,)).fetchone()
+            if memo is None:
+                self.refresh_memos()
+                return
+        dlg = MemoDialog(self, memo)
+        accepted = dlg.exec() == QDialog.Accepted
+        if dlg.deleted:
+            self.refresh_memos()
+            return
+        if not accepted:
+            return
+        values = dlg.values()
+        now = datetime.now().isoformat(timespec="seconds")
+        with db_session() as con:
+            if memo_id:
+                con.execute("UPDATE memo SET title=?, body=?, pinned=?, edited_at=?, dirty=1 WHERE id=?",
+                            (values["title"], values["body"], values["pinned"], now, memo_id))
+            else:
+                con.execute("INSERT INTO memo(id, title, body, pinned, created_at, edited_at, dirty) "
+                            "VALUES(?,?,?,?,?,?,1)",
+                            (str(uuid.uuid4()), values["title"], values["body"], values["pinned"], now, now))
+        self.refresh_memos()
+
+    def toggle_memo_pin(self, memo_id):
+        memo_id = str(memo_id)
+        with db_session() as con:
+            row = con.execute("SELECT pinned FROM memo WHERE id=?", (memo_id,)).fetchone()
+            if row is None:
+                return
+            con.execute("UPDATE memo SET pinned=?, dirty=1 WHERE id=?", (0 if row["pinned"] else 1, memo_id))
+        self.refresh_memos()
+
     def toggle_schedule_fields(self, text=None):
         freq = LABEL_FREQS.get(self.freq_combo.currentText(), "weekly")
         self.weekday_combo.setEnabled(freq == "weekly")
@@ -9592,6 +9944,7 @@ class SmartWorkManager(QMainWindow):
             self.refresh_search()
         self.refresh_notification_states()
         self.refresh_stage_tasks()
+        self.refresh_memos()
 
     def refresh_dashboard(self):
         if self.dash_follow_today and self.dash_date != date.today():
