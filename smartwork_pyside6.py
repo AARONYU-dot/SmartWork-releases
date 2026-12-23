@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.6"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.7"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -8484,13 +8484,23 @@ class SmartWorkManager(QMainWindow):
             segments = []
             for row, week in enumerate(weeks, start=1):
                 placed, lane_count, hidden = layout_calendar_week(week, entries, max_chips)
+                # 기간 업무 띠는 그 띠가 실제로 걸친 날짜의 칸에만 자리를 비워 둡니다.
+                # (주 전체에 lane_count 만큼 빈 줄을 넣으면 띠가 없는 날의 일정 칩이 아래로 밀리고
+                #  위 두 줄이 빈 채로 1개만 보이는 문제가 생깁니다.)
+                day_lanes = {}
+                for seg in placed:
+                    need = seg["lane"] + 1   # 앞 줄이 비어 있어도 띠 높이가 어긋나지 않게 0번 줄부터 확보
+                    day = seg["first"]
+                    while day <= seg["last"]:
+                        day_lanes[day] = max(day_lanes.get(day, 0), need)
+                        day += timedelta(days=1)
                 week_cells = {}
                 for col, day in enumerate(week):
                     cell = CalendarDayCell(
                         day, day.month == self.cal_month.month, entries.get(day, []), day == today,
                         day == self.cal_selected, holiday_name(day), self.select_calendar_day,
                         max_chips=max_chips, on_open=self.open_dashboard_for_day,
-                        lanes=lane_count, hidden_spans=hidden.get(day, 0),
+                        lanes=day_lanes.get(day, 0), hidden_spans=hidden.get(day, 0),
                         min_height=cell_metrics["min_height"],
                         chip_h=cell_metrics["chip_h"],
                         compact=cell_metrics["compact"])
