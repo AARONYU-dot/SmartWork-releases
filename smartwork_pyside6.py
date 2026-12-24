@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.8"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.9"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -2305,6 +2305,124 @@ def enter_to_submit(callback, *widgets):
             targets += widget.findChildren(QLineEdit, options=Qt.FindDirectChildrenOnly)
         for target in targets:
             target.installEventFilter(flt)
+
+
+class CtrlWCloseFilter(QObject):
+    """어느 창에 포커스가 있든 Ctrl+W 로 그 창을 닫습니다.
+
+    - 한글 IME 입력 상태에서도 동작하도록 키 값(Qt.Key_W)과 함께 물리 키(VK 0x57)를 봅니다.
+    - 입력칸(QLineEdit·QTextEdit 등)에 포커스가 있어도 글자를 지우지 않고 창을 닫습니다.
+    - 메인 창은 기존 closeEvent(트레이로 숨김·열 너비 저장)를 그대로 타고,
+      상주 알림창은 × 버튼과 같은 dismiss() 로 닫아 재실행 복원 기록도 함께 정리합니다.
+    - 다이얼로그는 close() → reject() 로 닫혀 기존 결과 처리를 유지합니다.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+
+    @staticmethod
+    def is_ctrl_w_event(event):
+        try:
+            key = event.key()
+            native = int(event.nativeVirtualKey() or 0)
+            if key != Qt.Key.Key_W and native != 0x57:
+                return False
+            mods = event.modifiers()
+            if not (mods & Qt.KeyboardModifier.ControlModifier):
+                return False
+            if mods & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+                return False
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _window_for(widget):
+        if widget is None:
+            return None
+        try:
+            if isinstance(widget, QWidget):
+                win = widget.window()
+                if win is not None and win.isVisible():
+                    return win
+        except RuntimeError:
+            pass
+        return None
+
+    @classmethod
+    def close_target(cls, widget=None):
+        """키를 받은(포커스된) 최상위 창을 닫습니다. 닫았으면 True."""
+        app = QApplication.instance()
+        if app is None:
+            return False
+        try:
+            popup = QApplication.activePopupWidget()
+        except Exception:
+            popup = None
+        if popup is not None:
+            try:
+                if popup.isVisible():
+                    popup.close()      # 펼친 목록·드롭다운이 열려 있으면 그것만 먼저 닫기
+                    return True
+            except RuntimeError:
+                pass
+        win = cls._window_for(widget)
+        if win is None:
+            win = cls._window_for(QApplication.focusWidget())
+        if win is None:
+            try:
+                fallback = QApplication.activeModalWidget() or QApplication.activeWindow()
+            except Exception:
+                fallback = None
+            if fallback is not None and fallback.isVisible():
+                win = fallback
+        if win is None:
+            return False
+        try:
+            if win.windowType() in (Qt.WindowType.Popup, Qt.WindowType.ToolTip):
+                win.close()
+                return True
+        except Exception:
+            pass
+        dismiss = getattr(win, "dismiss", None)
+        if callable(dismiss) and hasattr(win, "dismissed_by_user"):
+            dismiss()      # 상주 알림창: × 버튼과 똑같이 닫고 복원 기록도 정리
+        else:
+            win.close()    # 메인 창(트레이 숨김) · 다이얼로그(reject) · 기타 창
+        return True
+
+    def eventFilter(self, obj, event):
+        try:
+            etype = event.type()
+            if etype == QEvent.Type.ShortcutOverride:
+                if self.is_ctrl_w_event(event):
+                    event.accept()
+                    return True
+            elif etype == QEvent.Type.KeyPress:
+                if self.is_ctrl_w_event(event):
+                    event.accept()
+                    self.close_target(obj)
+                    return True
+        except Exception as exc:
+            log_error(f"Ctrl+W 닫기 오류: {type(exc).__name__}: {exc}")
+        return False
+
+
+def install_ctrl_w_close(app=None):
+    """앱 전체에 Ctrl+W 창 닫기 필터를 한 번만 붙입니다."""
+    app = app or QApplication.instance()
+    if app is None:
+        return None
+    existing = getattr(app, "_sw_ctrl_w_filter", None)
+    if existing is not None:
+        return existing
+    flt = CtrlWCloseFilter(app)
+    app.installEventFilter(flt)
+    try:
+        app._sw_ctrl_w_filter = flt
+    except Exception:
+        pass
+    return flt
 
 
 def _rounded_mask(width, height, radius, top=False, bottom=False):
@@ -11906,6 +12024,7 @@ class SmartWorkManager(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    install_ctrl_w_close(app)   # 어느 창이든 Ctrl+W 로 닫기
     app.setApplicationName(APP_NAME)
     app.setQuitOnLastWindowClosed(False)
     app.setWindowIcon(make_app_icon())
