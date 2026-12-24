@@ -33,9 +33,9 @@ class SyncAuthError(SyncError):
 
 TASK_FIELDS = ["title", "detail", "category", "frequency", "weekday", "monthday", "due_time",
                "reminder_interval", "reminder_until", "enabled", "end_date", "holiday_alert",
-               "interval_days", "start_date", "repeat_until_done"]
+               "interval_days", "start_date", "repeat_until_done", "sort"]
 DAILY_FIELDS = ["due_date", "title", "detail", "category", "due_time", "reminder_interval",
-                "reminder_until", "status", "completed_at", "end_date", "carry_over"]
+                "reminder_until", "status", "completed_at", "end_date", "carry_over", "sort"]
 OCC_FIELDS = ["status", "completed_at"]
 MEMO_FIELDS = ["title", "body", "pinned", "edited_at"]
 
@@ -86,6 +86,16 @@ def local_to_remote_ts(text):
 
 def _text(value, default=""):
     return default if value is None else str(value)
+
+
+def _opt_int(value):
+    """업무 순서 번호처럼 비어 있을 수 있는 정수(없으면 None)."""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _int(value, default=0):
@@ -229,6 +239,10 @@ def ensure_sync_schema(con):
         con.execute("ALTER TABLE daily_tasks ADD COLUMN uuid TEXT")
     if "dirty" not in columns("daily_tasks"):
         con.execute("ALTER TABLE daily_tasks ADD COLUMN dirty INTEGER NOT NULL DEFAULT 1")
+    if "sort" not in columns("tasks"):
+        con.execute("ALTER TABLE tasks ADD COLUMN sort INTEGER")   # 업무 순서 번호(웹/PWA와 공유)
+    if "sort" not in columns("daily_tasks"):
+        con.execute("ALTER TABLE daily_tasks ADD COLUMN sort INTEGER")
     if "dirty" not in columns("occurrences"):
         # 회차는 '완료 상태가 바뀐 것'만 올립니다. 새로 만들어진 회차(dirty=0)는 서버로 보내지 않습니다.
         con.execute("ALTER TABLE occurrences ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0")
@@ -524,6 +538,7 @@ class SyncEngine:
             "end_date": row["end_date"] or None, "holiday_alert": bool(row["holiday_alert"]),
             "interval_days": _int(row["interval_days"], 1), "start_date": row["start_date"] or None,
             "repeat_until_done": bool(row["repeat_until_done"]),
+            "sort": _opt_int(row["sort"]),
             "deleted": False,
             "created_at": local_to_remote_ts(row["created_at"]) or datetime.now(timezone.utc).isoformat(),
         }
@@ -540,6 +555,7 @@ class SyncEngine:
             "interval_days": min(max(_int(r.get("interval_days"), 1), 1), 365),
             "start_date": _text(r.get("start_date")),
             "repeat_until_done": 1 if r.get("repeat_until_done") else 0,
+            "sort": _opt_int(r.get("sort")),
         }
 
     @staticmethod
@@ -551,6 +567,7 @@ class SyncEngine:
             "reminder_until": _text(row["reminder_until"], "18:00"), "status": _text(row["status"], "미완료"),
             "completed_at": local_to_remote_ts(row["completed_at"]), "deleted": False,
             "end_date": row["end_date"] or None, "carry_over": bool(row["carry_over"]),
+            "sort": _opt_int(row["sort"]),
             "created_at": local_to_remote_ts(row["created_at"]) or datetime.now(timezone.utc).isoformat(),
         }
 
@@ -563,6 +580,7 @@ class SyncEngine:
             "reminder_until": _text(r.get("reminder_until"), "18:00"), "status": _text(r.get("status"), "미완료"),
             "completed_at": remote_to_local_ts(r.get("completed_at")),
             "end_date": _text(r.get("end_date")), "carry_over": 1 if r.get("carry_over") else 0,
+            "sort": _opt_int(r.get("sort")),
         }
 
     # --- 공통 도우미 ---

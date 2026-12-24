@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.7"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.8"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -559,7 +559,8 @@ def init_db():
             holiday_alert INTEGER NOT NULL DEFAULT 0,
             interval_days INTEGER NOT NULL DEFAULT 1,
             start_date TEXT DEFAULT '',
-            repeat_until_done INTEGER NOT NULL DEFAULT 0
+            repeat_until_done INTEGER NOT NULL DEFAULT 0,
+            sort INTEGER
         );
         CREATE TABLE IF NOT EXISTS occurrences (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -585,7 +586,8 @@ def init_db():
             last_reminded_at TEXT,
             created_at TEXT NOT NULL,
             end_date TEXT DEFAULT '',
-            carry_over INTEGER NOT NULL DEFAULT 0
+            carry_over INTEGER NOT NULL DEFAULT 0,
+            sort INTEGER
         );
         CREATE TABLE IF NOT EXISTS categories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -634,6 +636,9 @@ def init_db():
         if "repeat_until_done" not in task_columns:
             # 반복 업무의 각 회차를 완료할 때까지 매일 같은 시간에 다시 알릴지 여부
             con.execute("ALTER TABLE tasks ADD COLUMN repeat_until_done INTEGER NOT NULL DEFAULT 0")
+        if "sort" not in task_columns:
+            # 사용자가 매긴 업무 순서 번호(1,2,3…). 웹/PWA 와 같은 값을 동기화합니다.
+            con.execute("ALTER TABLE tasks ADD COLUMN sort INTEGER")
         occurrence_columns = {row["name"] for row in con.execute("PRAGMA table_info(occurrences)").fetchall()}
         if "last_reminded_at" not in occurrence_columns:
             con.execute("ALTER TABLE occurrences ADD COLUMN last_reminded_at TEXT")
@@ -651,6 +656,9 @@ def init_db():
         if "carry_over" not in daily_columns:
             # '계속 업무': 완료할 때까지 주말·공휴일을 뺀 매 근무일에 자동으로 당일 업무로 다시 올라옴
             con.execute("ALTER TABLE daily_tasks ADD COLUMN carry_over INTEGER NOT NULL DEFAULT 0")
+        if "sort" not in daily_columns:
+            # 사용자가 매긴 업무 순서 번호(1,2,3…). 웹/PWA 와 같은 값을 동기화합니다.
+            con.execute("ALTER TABLE daily_tasks ADD COLUMN sort INTEGER")
         if not categories_existed:
             # 분류 목록이 처음 만들어질 때: 이미 등록된 업무에서 쓰던 분류를 선택 목록으로 가져옵니다.
             old_rows = con.execute(
@@ -1218,9 +1226,19 @@ class PersistentNotification(QWidget):
         outer.setContentsMargins(12, 8, 8, 8)
         outer.setSpacing(6)
 
-        # 1줄: 업무 내용 + 닫기 버튼
+        # 1줄: 순서 번호 배지 + 업무 내용 + 닫기 버튼
         top = QHBoxLayout()
         top.setSpacing(4)
+        self.order_number = None
+        self.order_badge = QLabel("")
+        self.order_badge.setAlignment(Qt.AlignCenter)
+        self.order_badge.setFixedSize(22, 22)
+        self.order_badge.setStyleSheet(
+            f"QLabel {{ background: {ACCENT}; color: #1b1b1b; border-radius: 11px; "
+            "font-size: 9pt; font-weight: 800; }"
+        )
+        self.order_badge.setVisible(False)
+        top.addWidget(self.order_badge, 0, Qt.AlignTop)
         body = QLabel(message)
         self.body_label = body
         self.message_text = message
@@ -1229,8 +1247,8 @@ class PersistentNotification(QWidget):
         body.setWordWrap(True)
         body.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         body.setTextFormat(Qt.PlainText)
-        body.setToolTip("다른 알림창 위로 끌어 놓으면 알림 순서를 바꿀 수 있습니다.")
-        body.setFixedWidth(width - 12 - 8 - 20 - 4)
+        body.setToolTip("끌어서 다른 알림 위에 놓으면 순서를 바꿉니다(업무 순서 번호도 함께 바뀝니다).")
+        body.setFixedWidth(width - 12 - 8 - 20 - 4 - 26)
         body.setStyleSheet(
             "font-size: 12px; font-weight: 700; color: #ffffff; "
             "background: transparent; padding: 0px; margin: 0px;"
@@ -1400,6 +1418,20 @@ class PersistentNotification(QWidget):
         self.resize(self._fixed_width, height)
         self.update()
         return True
+
+    def set_order_number(self, number):
+        """알림에 업무 순서 번호 배지를 표시합니다. number 가 None 이면 배지를 숨깁니다."""
+        number = sort_number(number)
+        if number == self.order_number:
+            return
+        self.order_number = number
+        if number is None:
+            self.order_badge.setText("")
+            self.order_badge.setVisible(False)
+        else:
+            self.order_badge.setText(str(number))
+            self.order_badge.setVisible(True)
+            self.order_badge.setToolTip(f"업무 순서 {number}번 · 알림도 이 번호 순서대로 정렬됩니다")
 
     def set_urgent(self, urgent):
         """종료 시각 임박 여부. True면 빨간색으로 깜빡이고, False면 원래 색으로 돌아갑니다."""
@@ -2866,16 +2898,132 @@ class DragOutListWidget(QListWidget):
         return super().eventFilter(watched, event)
 
 
+ORDER_SORT_MODES = ("order", "time", "title", "category")
+ORDER_SORT_LABELS = {"order": "순서 번호순 (자동)", "time": "시간순", "title": "제목순", "category": "분류순"}
+
+
+def sort_number(value):
+    """저장된 업무 순서 번호(1,2,3…)를 정수로 읽습니다. 없거나 잘못된 값이면 None."""
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _order_item_time(item):
+    return str(item.get("time") or item.get("due_time") or "")
+
+
+def _order_legacy_key(item):
+    """기존 정책: 미완료 먼저, 알림 시간순, 제목순."""
+    return (item.get("status") == "완료", _order_item_time(item), str(item.get("title") or ""))
+
+
+def ordered_dashboard_items(rows, mode="order"):
+    """오늘의 업무 목록(row dict)을 정렬 방식에 맞게 정렬한 새 목록을 돌려줍니다.
+
+    - order(기본): 사용자가 매긴 순서 번호(sort) 오름차순. 번호가 없는 항목은 기존 기준
+      (미완료 먼저·알림 시간순·제목순)으로 뒤에 붙습니다.
+    - time: 기존 기준, title/category: 미완료 먼저 + 제목/분류순.
+    """
+    rows = list(rows)
+    if mode == "time":
+        return sorted(rows, key=_order_legacy_key)
+    if mode == "title":
+        return sorted(rows, key=lambda r: (r.get("status") == "완료", str(r.get("title") or ""), _order_item_time(r)))
+    if mode == "category":
+        return sorted(rows, key=lambda r: (r.get("status") == "완료", str(r.get("category") or ""),
+                                            _order_item_time(r), str(r.get("title") or "")))
+    numbered = [r for r in rows if sort_number(r.get("sort")) is not None]
+    rest = [r for r in rows if sort_number(r.get("sort")) is None]
+    numbered.sort(key=lambda r: (sort_number(r.get("sort")), _order_legacy_key(r)))
+    rest.sort(key=_order_legacy_key)
+    return numbered + rest
+
+
+def make_order_badge(number, small=False):
+    """업무 순서 번호 배지(노란 원형 숫자)."""
+    label = QLabel(str(number))
+    label.setObjectName("orderBadge")
+    label.setAlignment(Qt.AlignCenter)
+    size = 18 if small else 22
+    label.setFixedSize(size, size)
+    label.setStyleSheet(
+        f"QLabel#orderBadge {{ background: {ACCENT}; color: #1b1b1b; border-radius: {size // 2}px; "
+        f"font-size: {'9pt' if small else '9.5pt'}; font-weight: 800; padding: 0px; }}"
+    )
+    label.setToolTip(f"업무 순서 {number}번")
+    return label
+
+
+class ReorderHandle(QLabel):
+    """업무 카드 왼쪽의 ⠿ 손잡이. 누른 채 끌어 순서를 바꾸고, Alt+↑/↓ 로도 한 칸 이동합니다."""
+
+    def __init__(self, on_start=None, on_move=None, on_end=None, on_step=None, parent=None):
+        super().__init__("⠿", parent)
+        self.setObjectName("dragHandle")
+        self.setFixedSize(22, 34)
+        self.setAlignment(Qt.AlignCenter)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setToolTip("끌어서 업무 순서를 바꿉니다 (Alt+↑/↓ 로도 이동)")
+        self.setStyleSheet(
+            "QLabel#dragHandle { color: #9a9a9a; font-size: 14pt; background: transparent; border-radius: 6px; }"
+            "QLabel#dragHandle:hover { color: %s; background: #333333; }" % ACCENT
+        )
+        self._on_start, self._on_move, self._on_end, self._on_step = on_start, on_move, on_end, on_step
+        self._pressed = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton and self._on_start is not None and self.isEnabled():
+            self._pressed = True
+            self.setCursor(Qt.ClosedHandCursor)
+            event.accept()
+            self._on_start(self)
+        else:
+            super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._pressed and (event.buttons() & Qt.LeftButton) and self._on_move is not None:
+            event.accept()
+            self._on_move(self, event.globalPosition().toPoint())
+        else:
+            super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._pressed and event.button() == Qt.LeftButton:
+            self._pressed = False
+            self.unsetCursor()
+            event.accept()
+            if self._on_end is not None:
+                self._on_end(self, event.globalPosition().toPoint())
+        else:
+            super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if self._on_step is not None and (event.modifiers() & Qt.AltModifier) and event.key() in (Qt.Key_Up, Qt.Key_Down):
+            event.accept()
+            self._on_step(self, -1 if event.key() == Qt.Key_Up else 1)
+        else:
+            super().keyPressEvent(event)
+
+
 class TaskRow(QFrame):
     """업무 한 줄 카드(웹 화면과 같은 모양): 체크 / 제목(줄바꿈)·분류·상세(한 줄) / 시간·상태 / ⋯ 메뉴."""
 
     def __init__(self, key, title, time_text, category, detail, status, completed_at,
                  on_set_status, on_detail=None, on_open=None, parent=None, on_permanent=None,
-                 tag="", note="", menu_actions=None, tooltip=None, on_drag_out=None):
+                 tag="", note="", menu_actions=None, tooltip=None, on_drag_out=None,
+                 ordinal=None, on_reorder_start=None, on_reorder_move=None, on_reorder_end=None,
+                 on_move_step=None, reorder_enabled=True):
         super().__init__(parent)
         self.key = key
         self.on_open = on_open
         self.on_drag_out = on_drag_out
+        self.ordinal = ordinal
+        self.handle = None
         self._drag_press_global = None
         self._drag_in_progress = False
         base_tip = tooltip or "더블클릭하면 해당 업무 설정으로 이동합니다"
@@ -2891,6 +3039,15 @@ class TaskRow(QFrame):
         row = QHBoxLayout(self)
         row.setContentsMargins(14, 12, 14, 12)
         row.setSpacing(12)
+
+        if on_reorder_start is not None:
+            handle = ReorderHandle(on_start=on_reorder_start, on_move=on_reorder_move,
+                                   on_end=on_reorder_end, on_step=on_move_step)
+            handle.setEnabled(bool(reorder_enabled))
+            if not reorder_enabled:
+                handle.setToolTip("‘순서 번호순 (자동)’ 정렬의 ‘전체’ 보기에서 끌어 순서를 바꿀 수 있습니다")
+            row.addWidget(handle, 0, Qt.AlignVCenter)
+            self.handle = handle
 
         check = QPushButton("")
         if done:
@@ -2913,6 +3070,8 @@ class TaskRow(QFrame):
         title_row = QHBoxLayout()
         title_row.setSpacing(6)
         title_row.setContentsMargins(0, 0, 0, 0)
+        if ordinal is not None:
+            title_row.addWidget(make_order_badge(ordinal), 0, Qt.AlignTop)
         if tag:
             tag_label = QLabel(tag)
             tag_label.setObjectName("rowTag")
@@ -2971,6 +3130,26 @@ class TaskRow(QFrame):
         pill_layout.addWidget(pill_icon)
         pill_layout.addWidget(QLabel(pill_text))
         meta.addWidget(pill, 0, Qt.AlignRight)
+
+        if on_move_step is not None:
+            move_row = QHBoxLayout()
+            move_row.setContentsMargins(0, 0, 0, 0)
+            move_row.setSpacing(4)
+            move_row.setAlignment(Qt.AlignRight)
+            for arrow, delta, tip in (("▲", -1, "위로 이동 (Alt+↑)"), ("▼", 1, "아래로 이동 (Alt+↓)")):
+                mv = QPushButton(arrow)
+                mv.setObjectName("orderMoveBtn")
+                mv.setFixedSize(28, 22)
+                mv.setCursor(Qt.PointingHandCursor)
+                mv.setToolTip(tip)
+                mv.setStyleSheet(
+                    "QPushButton#orderMoveBtn { background: transparent; border: 1px solid #444444; "
+                    "border-radius: 6px; color: #bbbbbb; font-size: 8pt; padding: 0px; }"
+                    f"QPushButton#orderMoveBtn:hover {{ border-color: {ACCENT}; color: {ACCENT}; }}"
+                )
+                mv.clicked.connect(lambda _=False, d=delta: on_move_step(key, d))
+                move_row.addWidget(mv)
+            meta.addLayout(move_row)
         row.addLayout(meta)
         row.setAlignment(meta, Qt.AlignVCenter)
 
@@ -2987,7 +3166,7 @@ class TaskRow(QFrame):
 
         if self.on_drag_out is not None:
             for child in self.findChildren(QWidget):
-                if isinstance(child, QAbstractButton):
+                if isinstance(child, QAbstractButton) or child is self.handle:
                     continue
                 child.installEventFilter(self)
 
@@ -3123,10 +3302,11 @@ class RecurringCard(QFrame):
     """반복 업무 한 줄 카드(웹과 같은 모양): 제목 / 일정 요약 / 분류·상세 + 사용 스위치 + ⋯ 메뉴."""
 
     def __init__(self, key, title, info, sub, enabled, on_toggle, on_open, menu_actions,
-                 tooltip="", occ_state=None, holiday_state=None, compact=False, parent=None):
+                 tooltip="", occ_state=None, holiday_state=None, compact=False, parent=None, ordinal=None):
         super().__init__(parent)
         self.key = key
         self.on_open = on_open
+        self.ordinal = ordinal
         self.setObjectName("taskRow")
         self.setAttribute(Qt.WA_StyledBackground, True)
         if tooltip:
@@ -3140,7 +3320,15 @@ class RecurringCard(QFrame):
         heading.setText(title)
         heading.setObjectName("rowTitle" if enabled else "rowTitleDone")
         _wrap_label(heading)
-        text_box.addWidget(heading)
+        if ordinal is not None:
+            head_row = QHBoxLayout()
+            head_row.setContentsMargins(0, 0, 0, 0)
+            head_row.setSpacing(6)
+            head_row.addWidget(make_order_badge(ordinal, small=True), 0, Qt.AlignTop)
+            head_row.addWidget(heading, 1)
+            text_box.addLayout(head_row)
+        else:
+            text_box.addWidget(heading)
         for text in (info, sub):
             if text:
                 label = ElideLabel(text)
@@ -8716,9 +8904,38 @@ class SmartWorkManager(QMainWindow):
         head.addWidget(seg)
         lp.addLayout(head)
 
-        # 당일 업무 / 반복 업무 박스: 두 박스가 한 화면에 함께 보이고, 스크롤은 각 박스 안쪽에 따로 있습니다.
+        # 정렬 방식: 기본은 사용자가 매긴 순서 번호순(자동)이고, 자동 정렬 버튼으로 1..N 번호를 다시 매깁니다.
+        sbar = QHBoxLayout()
+        sbar.setSpacing(8)
+        slabel = QLabel("정렬")
+        slabel.setObjectName("panelSub")
+        sbar.addWidget(slabel)
+        self.dash_sort_combo = QComboBox()
+        for key in ORDER_SORT_MODES:
+            self.dash_sort_combo.addItem(ORDER_SORT_LABELS[key], key)
+        saved_mode = str(load_ui_settings().get("dash_sort_mode", "order"))
+        self.dash_sort_mode = saved_mode if saved_mode in ORDER_SORT_MODES else "order"
+        self.dash_sort_combo.setCurrentIndex(ORDER_SORT_MODES.index(self.dash_sort_mode))
+        self.dash_sort_combo.setFixedWidth(200)
+        self.dash_sort_combo.setToolTip("오늘의 업무 목록 정렬 방식 (기본: 순서 번호순)")
+        self.dash_sort_combo.currentIndexChanged.connect(
+            lambda _i: self.set_dash_sort_mode(self.dash_sort_combo.currentData()))
+        sbar.addWidget(self.dash_sort_combo)
+        self.dash_auto_sort_btn = QPushButton("↕ 자동 정렬")
+        self.dash_auto_sort_btn.setObjectName("calToggleBtn")
+        self.dash_auto_sort_btn.setCursor(Qt.PointingHandCursor)
+        self.dash_auto_sort_btn.setToolTip("업무 순서 번호를 1번부터 빈틈없이 다시 매기고 순서 번호순으로 정렬합니다")
+        self.dash_auto_sort_btn.clicked.connect(lambda _=False: self.auto_sort_dashboard())
+        sbar.addWidget(self.dash_auto_sort_btn)
+        self.dash_sort_hint = QLabel("⠿ 손잡이를 끌어 순서를 바꾸세요")
+        self.dash_sort_hint.setObjectName("panelSub")
+        sbar.addWidget(self.dash_sort_hint)
+        sbar.addStretch(1)
+        lp.addLayout(sbar)
+
+        # 오늘의 업무(당일 + 반복) 하나의 순서 목록 박스: 순서 번호대로 위에서 아래로 보여 줍니다.
         self.dash_groups = {}
-        for gkey, gtitle, gcolor in (("daily", "당일 업무", BLUE), ("recurring", "반복 업무", ACCENT)):
+        for gkey, gtitle, gcolor in (("all", "오늘의 업무", BLUE),):
             box = QFrame()
             box.setObjectName("taskGroup")
             box.setAttribute(Qt.WA_StyledBackground, True)
@@ -8754,7 +8971,7 @@ class SmartWorkManager(QMainWindow):
             host_layout.setSpacing(8)
             scroll.setWidget(host)
             bl.addWidget(wrap_scroll_area_with_scrollbar(scroll), 1)
-            lp.addWidget(box, 1)  # 두 박스가 높이를 똑같이 나눠 가짐
+            lp.addWidget(box, 1)
             self.dash_groups[gkey] = {"title": gtitle, "count": gc, "scroll": scroll,
                                       "host": host, "layout": host_layout}
         self.dash_splitter.addWidget(list_panel)
@@ -9376,7 +9593,8 @@ class SmartWorkManager(QMainWindow):
         with db_session() as con:
             rows = con.execute("""SELECT * FROM daily_tasks
                 WHERE due_date<=? AND COALESCE(NULLIF(end_date,''),due_date)>=?
-                ORDER BY CASE WHEN status='미완료' THEN 0 ELSE 1 END, due_time, id""",
+                ORDER BY CASE WHEN sort IS NULL THEN 1 ELSE 0 END, sort,
+                         CASE WHEN status='미완료' THEN 0 ELSE 1 END, due_time, id""",
                 (view_day.isoformat(), view_day.isoformat())).fetchall()
         done_count = sum(1 for r in rows if r["status"] == "완료")
         day_text = f"{view_day.month}월 {view_day.day}일 ({WEEKDAYS[view_day.weekday()][0]})"
@@ -9423,7 +9641,8 @@ class SmartWorkManager(QMainWindow):
                               ("수정", lambda t=tid: self.open_daily_edit(t)),
                               ("삭제", lambda t=tid: self.delete_daily_task(t))],
                 tooltip="더블클릭하면 수정 창이 열립니다",
-                on_drag_out=self.add_task_notification_from_drag)
+                on_drag_out=self.add_task_notification_from_drag,
+                ordinal=sort_number(r["sort"]))
             cards.append((tid, card))
         self.daily_cards.set_cards(cards, "등록된 당일 업무가 없습니다.")
 
@@ -9984,18 +10203,169 @@ class SmartWorkManager(QMainWindow):
                     "interval": f"[{task_interval_days(r)}일마다]",
                 }.get(r["frequency"], "")
                 note = f"예정일 {due_day.month}/{due_day.day}" if due_day != today else ""
-                rows.append((r["due_time"], r["title"], r["category"], r["detail"], r["status"],
-                             f"occ:{r['occurrence_id']}", r["title"], r["completed_at"], note))
+                rows.append({
+                    "time": r["due_time"], "title": r["title"], "category": r["category"],
+                    "detail": r["detail"], "status": r["status"],
+                    "key": f"occ:{r['occurrence_id']}", "display_title": r["title"],
+                    "completed_at": r["completed_at"], "note": note,
+                    "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
+                    "kind": "occurrence", "rid": r["id"], "frequency": frequency,
+                })
         for r in daily:
             span = daily_span(r)
             note = ""
             if span and span[1] > span[0]:
                 note = f"{span[0].month:02d}-{span[0].day:02d} ~ {span[1].month:02d}-{span[1].day:02d}"
-            rows.append((r["due_time"], r["title"], r["category"], r["detail"], r["status"],
-                         f"daily:{r['id']}", r["title"], r["completed_at"], note))
-        rows.sort(key=lambda x: (x[4] == "완료", x[0], x[1]))  # 완료한 업무는 맨 아래로
+            rows.append({
+                "time": r["due_time"], "title": r["title"], "category": r["category"],
+                "detail": r["detail"], "status": r["status"], "key": f"daily:{r['id']}",
+                "display_title": r["title"], "completed_at": r["completed_at"], "note": note,
+                "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
+                "kind": "daily", "rid": r["id"], "frequency": "",
+            })
+        # 기본은 사용자가 매긴 순서 번호순(번호 없는 항목은 미완료 먼저·시간순·제목순으로 뒤에).
+        rows = ordered_dashboard_items(rows, getattr(self, "dash_sort_mode", "order"))
         self._dash_rows = rows
         self._render_dashboard()
+
+    def set_dash_sort_mode(self, mode):
+        """오늘의 업무 정렬 방식을 바꾸고 ui_settings 에 저장합니다."""
+        mode = str(mode or "order")
+        if mode not in ORDER_SORT_MODES:
+            return
+        self.dash_sort_mode = mode
+        try:
+            settings = load_ui_settings()
+            settings["dash_sort_mode"] = mode
+            save_ui_settings(settings)
+        except Exception as exc:
+            log_error(f"정렬 방식 저장 오류: {type(exc).__name__}: {exc}")
+        if hasattr(self, "dash_sort_combo"):
+            idx = ORDER_SORT_MODES.index(mode)
+            if self.dash_sort_combo.currentIndex() != idx:
+                self.dash_sort_combo.blockSignals(True)
+                self.dash_sort_combo.setCurrentIndex(idx)
+                self.dash_sort_combo.blockSignals(False)
+        self.refresh_dashboard()
+
+    def auto_sort_dashboard(self):
+        """업무 순서 번호를 위에서부터 1..N으로 빈틈없이 다시 매기고 순서 번호순으로 정렬합니다."""
+        if getattr(self, "dash_sort_mode", "order") != "order":
+            self.set_dash_sort_mode("order")
+        else:
+            self.refresh_dashboard()
+        rows = list(getattr(self, "_dash_rows", []))
+        if not rows:
+            return
+        self.apply_dashboard_order(rows)
+
+    def move_dashboard_item(self, key, delta):
+        """▲▼ 버튼·Alt+↑/↓: 오늘의 업무에서 한 항목을 위/아래로 한 칸 옮깁니다."""
+        if getattr(self, "dash_sort_mode", "order") != "order":
+            self.set_dash_sort_mode("order")
+        rows = list(getattr(self, "_dash_rows", []))
+        idx = next((i for i, r in enumerate(rows) if r["key"] == key), -1)
+        target = idx + delta
+        if idx < 0 or target < 0 or target >= len(rows):
+            return
+        item = rows.pop(idx)
+        rows.insert(target, item)
+        self.apply_dashboard_order(rows)
+
+    def apply_dashboard_order(self, ordered_rows):
+        """ordered_rows 순서대로 1..N 번호를 매겨 tasks/daily_tasks.sort 에 저장합니다(바뀐 레코드만)."""
+        seen, plan = set(), []
+        n = 0
+        for row in ordered_rows:
+            ident = (row["kind"], row["rid"])
+            if ident in seen:
+                continue
+            seen.add(ident)
+            n += 1
+            plan.append((row["kind"], int(row["rid"]), n))
+        changed = 0
+        try:
+            with db_session() as con:
+                for kind, rid, number in plan:
+                    table = "daily_tasks" if kind == "daily" else "tasks"
+                    cur = con.execute(f"SELECT sort FROM {table} WHERE id=?", (rid,)).fetchone()
+                    if cur is None or sort_number(cur["sort"]) == number:
+                        continue
+                    con.execute(f"UPDATE {table} SET sort=?, dirty=1 WHERE id=?", (number, rid))
+                    changed += 1
+        except Exception as exc:
+            log_error(f"업무 순서 저장 오류: {type(exc).__name__}: {exc}")
+            return 0
+        if changed:
+            self.refresh_dashboard()
+            self.refresh_daily_tasks()
+            self.refresh_tasks()
+            log_error("업무 순서 저장: " + ", ".join(f"{k}:{r}={nn}" for k, r, nn in plan))
+        return changed
+
+    # ── 오늘의 업무 드래그 정렬(⠿ 손잡이) ──
+    @staticmethod
+    def _dash_row_css(row, css):
+        try:
+            row.setStyleSheet(css)
+        except RuntimeError:
+            pass
+
+    def _dash_drag_clear_marks(self):
+        for r in getattr(self, "_dash_order_rows", []):
+            self._dash_row_css(r, "")
+
+    def _dash_reorder_start(self, row):
+        if getattr(self, "dash_sort_mode", "order") != "order" or self.dash_filter != "all":
+            return
+        self._dash_drag_row = row
+        self._dash_drag_changed = False
+        self._dash_row_css(row, f"QFrame#taskRow {{ border: 2px solid {ACCENT}; border-radius: 10px; }}")
+
+    def _dash_reorder_move(self, row, global_pos):
+        all_rows = list(getattr(self, "_dash_order_rows", []))
+        if row not in all_rows:
+            return
+        others = [r for r in all_rows if r is not row]
+        insert_at = len(others)
+        for i, r in enumerate(others):
+            try:
+                center_y = r.mapToGlobal(QPoint(0, r.height() // 2)).y()
+            except RuntimeError:
+                continue
+            if global_pos.y() < center_y:
+                insert_at = i
+                break
+        new_order = others[:insert_at] + [row] + others[insert_at:]
+        if new_order == all_rows:
+            return
+        g = self.dash_groups.get("all") if hasattr(self, "dash_groups") else None
+        if g is not None:
+            g["layout"].removeWidget(row)
+            g["layout"].insertWidget(insert_at, row)
+        self._dash_order_rows = new_order
+        self._dash_drag_changed = True
+        self._dash_drag_clear_marks()
+        self._dash_row_css(row, f"QFrame#taskRow {{ border: 2px solid {ACCENT}; border-radius: 10px; }}")
+        if insert_at < len(others):
+            self._dash_row_css(others[insert_at], f"QFrame#taskRow {{ border-top: 2px solid {ACCENT}; border-radius: 10px; }}")
+
+    def _dash_reorder_end(self, row, global_pos=None):
+        if getattr(self, "_dash_drag_row", None) is None:
+            return
+        self._dash_drag_row = None
+        self._dash_drag_clear_marks()
+        self._dash_row_css(row, "")
+        if not getattr(self, "_dash_drag_changed", False):
+            return
+        self._dash_drag_changed = False
+        order_keys = [r.key for r in getattr(self, "_dash_order_rows", [])]
+        by_key = {r["key"]: r for r in getattr(self, "_dash_rows", [])}
+        ordered = [by_key[k] for k in order_keys if k in by_key]
+        for r in getattr(self, "_dash_rows", []):
+            if r["key"] not in order_keys:
+                ordered.append(r)
+        self.apply_dashboard_order(ordered)
 
     def _render_dashboard(self):
         view = self.dash_date
@@ -10012,17 +10382,19 @@ class SmartWorkManager(QMainWindow):
         self.dash_date_info.setToolTip(date_info_text)
         rows = self._dash_rows
         total = len(rows)
-        done = sum(1 for x in rows if x[4] == "완료")
+        done = sum(1 for x in rows if x["status"] == "완료")
         pending = total - done
         percent = round(done * 100 / total) if total else 0
-        recurring_n = sum(1 for x in rows if str(x[5]).startswith("occ:"))
-        pending_rows = [x for x in rows if x[4] != "완료"]
+        recurring_n = sum(1 for x in rows if str(x["key"]).startswith("occ:"))
+        pending_rows = [x for x in rows if x["status"] != "완료"]
+        mode = getattr(self, "dash_sort_mode", "order")
 
         self.stat_total.set_values(f"{total}건", f"반복 {recurring_n}건 · 당일 {total - recurring_n}건")
         self.stat_done.set_values(f"{done}건", "처리한 업무" if done else "아직 완료한 업무가 없습니다")
+        earliest = min((x["time"] or "" for x in pending_rows), default="")
         self.stat_pending.set_values(
             f"{pending}건",
-            f"가장 이른 알림 {pending_rows[0][0]}" if pending_rows else "모든 업무를 완료했습니다")
+            f"가장 이른 알림 {earliest}" if pending_rows else "모든 업무를 완료했습니다")
         self.stat_rate.set_values(f"{percent}%", f"{done} / {total} 완료")
         self.ring.set_progress(percent, f"{percent}%", f"{done}/{total} 완료")
         if hasattr(self, "dash_side_inline"):
@@ -10030,63 +10402,88 @@ class SmartWorkManager(QMainWindow):
                 f"·  완료 {percent}% ({done}/{total}) · 남은 업무 {len(pending_rows)}건")
 
         flt = self.dash_filter
-        shown = [x for x in rows if flt == "all" or (flt == "done") == (x[4] == "완료")]
+        shown = [x for x in rows if flt == "all" or (flt == "done") == (x["status"] == "완료")]
         self.list_count.setText(f"{len(shown)}건")
 
+        if hasattr(self, "dash_sort_combo") and self.dash_sort_combo.currentIndex() != ORDER_SORT_MODES.index(mode):
+            self.dash_sort_combo.blockSignals(True)
+            self.dash_sort_combo.setCurrentIndex(ORDER_SORT_MODES.index(mode))
+            self.dash_sort_combo.blockSignals(False)
+        if hasattr(self, "dash_sort_hint"):
+            if mode == "order" and flt == "all":
+                self.dash_sort_hint.setText("⠿ 손잡이를 끌어 순서를 바꾸세요 (Alt+↑/↓)")
+            elif mode == "order":
+                self.dash_sort_hint.setText("순서 변경은 ‘전체’ 보기에서")
+            else:
+                numbered_n = sum(1 for r in rows if sort_number(r.get("sort")) is not None)
+                self.dash_sort_hint.setText(f"저장된 순서 번호 {numbered_n}건")
+
+        ord_map = {row["key"]: idx + 1 for idx, row in enumerate(rows)}
         self._dash_task_rows = {}   # 업무 key -> (카드 위젯, 그 카드가 들어 있는 스크롤 영역)
         self._dash_picked = None
-        group_rows_map = {
-            "daily": [x for x in shown if not str(x[5]).startswith("occ:")],
-            "recurring": [x for x in shown if str(x[5]).startswith("occ:")],
-        }
-        for gkey, group_rows in group_rows_map.items():
-            g = self.dash_groups[gkey]
-            g_done = sum(1 for x in group_rows if x[4] == "완료")
-            g["count"].setText(f"{len(group_rows)}건" + (f" · 완료 {g_done}" if group_rows else ""))
-            scroll_value = g["scroll"].verticalScrollBar().value()
-            g["host"].setUpdatesEnabled(False)
-            self._clear_layout(g["layout"])
-            for time_text, title, category, detail, status, key, display_title, completed_at, note in group_rows:
-                task_row = TaskRow(
-                    key, display_title, time_text, category, detail, status, completed_at,
-                    on_set_status=self.set_status_from_card, on_detail=self.show_task_detail,
-                    on_open=self.open_task_settings,
-                    on_permanent=self.permanent_from_card if str(key).startswith("occ:") else None,
-                    tag="반복" if str(key).startswith("occ:") else "", note=note,
-                    on_drag_out=self.add_task_notification_from_drag)
-                g["layout"].addWidget(task_row)
-                self._dash_task_rows[key] = (task_row, g["scroll"])
-            if not group_rows:
-                kind = g["title"]
-                empty = QLabel(f"{day_word} {kind}가 없습니다." if flt == "all" else "해당하는 업무가 없습니다.")
-                empty.setAlignment(Qt.AlignCenter)
-                empty.setStyleSheet("font-size: 10pt; color: #9a9a9a; padding: 18px; background: transparent;")
-                g["layout"].addWidget(empty)
-            g["layout"].addStretch(1)
-            g["host"].setUpdatesEnabled(True)
-            QTimer.singleShot(0, lambda sc=g["scroll"], v=scroll_value: sc.verticalScrollBar().setValue(v))
+        self._dash_order_rows = []
+        can_drag = (mode == "order" and flt == "all")
+        group_rows = shown
+        g = self.dash_groups["all"]
+        g_done = sum(1 for x in group_rows if x["status"] == "완료")
+        g["count"].setText(f"{len(group_rows)}건" + (f" · 완료 {g_done}" if group_rows else ""))
+        scroll_value = g["scroll"].verticalScrollBar().value()
+        g["host"].setUpdatesEnabled(False)
+        self._clear_layout(g["layout"])
+        for row in group_rows:
+            key = row["key"]
+            display_ord = ord_map.get(key) if mode == "order" else sort_number(row.get("sort"))
+            task_row = TaskRow(
+                key, row["display_title"], row["time"], row["category"], row["detail"],
+                row["status"], row["completed_at"],
+                on_set_status=self.set_status_from_card, on_detail=self.show_task_detail,
+                on_open=self.open_task_settings,
+                on_permanent=self.permanent_from_card if str(key).startswith("occ:") else None,
+                tag="반복" if str(key).startswith("occ:") else "", note=row["note"],
+                on_drag_out=self.add_task_notification_from_drag,
+                ordinal=display_ord,
+                on_reorder_start=self._dash_reorder_start if can_drag else None,
+                on_reorder_move=self._dash_reorder_move, on_reorder_end=self._dash_reorder_end,
+                on_move_step=(lambda k, d: self.move_dashboard_item(k, d)) if mode == "order" else None,
+                reorder_enabled=can_drag)
+            g["layout"].addWidget(task_row)
+            self._dash_task_rows[key] = (task_row, g["scroll"])
+            self._dash_order_rows.append(task_row)
+        if not group_rows:
+            empty = QLabel(f"{day_word} 업무가 없습니다." if flt == "all" else "해당하는 업무가 없습니다.")
+            empty.setAlignment(Qt.AlignCenter)
+            empty.setStyleSheet("font-size: 10pt; color: #9a9a9a; padding: 18px; background: transparent;")
+            g["layout"].addWidget(empty)
+        g["layout"].addStretch(1)
+        g["host"].setUpdatesEnabled(True)
+        QTimer.singleShot(0, lambda sc=g["scroll"], v=scroll_value: sc.verticalScrollBar().setValue(v))
 
         self._clear_layout(self.upcoming_layout)
         if not pending_rows:
             none_label = QLabel("남은 업무가 없습니다.")
             none_label.setObjectName("panelSub")
             self.upcoming_layout.addWidget(none_label)
-        for pending in pending_rows[:12]:
-            time_text, title = pending[0], pending[1]
-            item = ClickableMiniRow(pending[5], self.focus_dashboard_task, self.open_task_settings)
+        for pending_row in pending_rows[:12]:
+            key = pending_row["key"]
+            title = pending_row["title"]
+            item = ClickableMiniRow(key, self.focus_dashboard_task, self.open_task_settings)
             item.setObjectName("miniRow")
             item.setAttribute(Qt.WA_StyledBackground, True)
             h = QHBoxLayout(item)
             h.setContentsMargins(10, 6, 10, 6)
             h.setSpacing(8)
-            dot = QLabel("●")
-            dot.setStyleSheet(f"color: {ORANGE}; font-size: 8pt;")
-            h.addWidget(dot)
+            num = ord_map.get(key) if mode == "order" else sort_number(pending_row.get("sort"))
+            if num is not None:
+                h.addWidget(make_order_badge(num, small=True))
+            else:
+                dot = QLabel("●")
+                dot.setStyleSheet(f"color: {ORANGE}; font-size: 8pt;")
+                h.addWidget(dot)
             t = ElideLabel(title)
             t.setObjectName("miniTitle")
             t.setToolTip(title)
             h.addWidget(t, 1)
-            tm = QLabel(time_text or "")
+            tm = QLabel(pending_row["time"] or "")
             tm.setObjectName("miniTime")
             h.addWidget(tm)
             self.upcoming_layout.addWidget(item)
@@ -10099,7 +10496,7 @@ class SmartWorkManager(QMainWindow):
     def refresh_tasks(self):
         today = date.today()
         with db_session() as con:
-            rows = con.execute("SELECT * FROM tasks ORDER BY id ASC").fetchall()
+            rows = con.execute("SELECT * FROM tasks ORDER BY CASE WHEN sort IS NULL THEN 1 ELSE 0 END, sort, id ASC").fetchall()
             occ_rows = con.execute("""SELECT o.id, o.task_id, o.due_date, o.status, t.repeat_until_done
                 FROM occurrences o JOIN tasks t ON t.id=o.task_id
                 WHERE (o.due_date BETWEEN ? AND ? OR
@@ -10163,7 +10560,8 @@ class SmartWorkManager(QMainWindow):
                 tooltip="더블클릭하면 수정 창이 열립니다",
                 occ_state=occ_state,
                 holiday_state=(holiday_on, lambda new_on, t=tid: self.set_task_holiday_alert(t, new_on)),
-                compact=getattr(self, "_tasks_card_compact", False))
+                compact=getattr(self, "_tasks_card_compact", False),
+                ordinal=sort_number(r["sort"]))
             cards.append((tid, card))
         self.task_count_label.setText(f"{len(rows)}건")
         self.task_cards.set_cards(cards, "등록된 반복 업무가 없습니다.")
@@ -10430,7 +10828,7 @@ class SmartWorkManager(QMainWindow):
                 rows = con.execute("""
                     SELECT o.id, o.due_date, o.status, o.last_reminded_at,
                            t.title, t.detail, t.frequency, t.due_time, t.reminder_interval, t.reminder_until,
-                           t.holiday_alert, t.interval_days, t.repeat_until_done
+                           t.holiday_alert, t.interval_days, t.repeat_until_done, t.sort AS sort
                     FROM occurrences o JOIN tasks t ON t.id=o.task_id
                     WHERE (o.due_date BETWEEN ? AND ? OR (t.repeat_until_done=1 AND o.due_date<?))
                       AND o.status!='완료' AND t.enabled=1 AND o.notify_done=0
@@ -10450,6 +10848,9 @@ class SmartWorkManager(QMainWindow):
                         continue
                     if reminder_is_due(r, now, repeat_each_day=continuing):
                         due_rows.append(r)
+                # 알림도 업무 순서 번호(sort) 순으로 울리도록 정렬합니다(번호 없는 업무는 뒤에).
+                due_rows.sort(key=lambda r: (sort_number(r["sort"]) is None, sort_number(r["sort"]) or 0,
+                                             str(r["due_time"] or ""), str(r["title"] or "")))
                 if due_rows:
                     log_error("반복업무 알림 대상: " + ", ".join(
                         f"id={r['id']} title={r['title']}" for r in due_rows
@@ -10539,6 +10940,9 @@ class SmartWorkManager(QMainWindow):
                     check["last_reminded_at"] = None  # 기간 업무: 어제까지의 알림 기록은 오늘 알림에 영향 없음
                 if reminder_is_due(check, now):
                     notify.append(r)
+            # 알림도 업무 순서 번호(sort) 순으로 울리도록 정렬합니다(번호 없는 업무는 뒤에).
+            notify.sort(key=lambda r: (sort_number(r["sort"]) is None, sort_number(r["sort"]) or 0,
+                                       str(r["due_time"] or ""), str(r["title"] or ""), int(r["id"])))
             for r in notify:
                 con.execute("UPDATE daily_tasks SET last_reminded_at=? WHERE id=?",
                             (now.isoformat(timespec="seconds"), r["id"]))
@@ -10758,6 +11162,11 @@ class SmartWorkManager(QMainWindow):
 
         # 순서를 수동 지정했으므로 완료/미완료 상태 자동 정렬보다 사용자 순서를 우선합니다.
         self._save_notification_order(layer_id, ordered)
+        # 업무 순서 번호가 있는 알림은 드래그로 바뀐 순서를 업무 순서 번호에도 반영합니다(단일 출처).
+        if self._apply_notification_order_to_tasks(ordered, layer_id):
+            self.refresh_dashboard()
+            self.refresh_daily_tasks()
+            self.refresh_tasks()
         for item in ordered:
             item.user_moved = False
             item._free_pos = None
@@ -11100,11 +11509,74 @@ class SmartWorkManager(QMainWindow):
             cursor = cursor - step if up else cursor + step
         return out
 
-    def _order_notifications_for_layout(self, toasts):
-        """완료 알림 기본 정렬을 유지하되, 사용자가 순서를 바꾼 레이어는 저장된 순서를 우선합니다.
+    def _toast_sort_number(self, toast):
+        """알림이 가리키는 업무(반복 업무 task / 당일 업무)에 저장된 순서 번호(sort)."""
+        try:
+            kind, tid = toast.task_key
+            lid = getattr(toast, "layer_id", ACTIVE_LAYER_ID)
+            with layer_context(lid), db_session() as con:
+                if kind == "daily":
+                    row = con.execute("SELECT sort FROM daily_tasks WHERE id=?", (tid,)).fetchone()
+                else:
+                    row = con.execute(
+                        "SELECT t.sort AS sort FROM occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.id=?",
+                        (tid,)).fetchone()
+            return sort_number(row["sort"]) if row is not None else None
+        except Exception:
+            return None
 
-        저장된 사용자 순서는 알림 버튼에 가까운 항목부터 기록합니다. 새로 생긴 알림은
-        기존 동작처럼 가장 가까운 위치(목록 앞)에 추가하고, 기존 알림의 상대 순서는 유지합니다.
+    def _refresh_notification_order_numbers(self):
+        """보이는 레이어의 알림창마다 업무 순서 번호 배지를 맞춥니다(저장 번호가 없으면 알림 순서 자리 번호)."""
+        try:
+            layer_toasts = [t for t in reversed(self.persistent_notifications)
+                            if getattr(t, "layer_id", ACTIVE_LAYER_ID) == ACTIVE_LAYER_ID]
+            ordered = self._order_notifications_for_layout(layer_toasts)
+            for idx, toast in enumerate(ordered):
+                num = self._toast_sort_number(toast)
+                if num is None:
+                    num = idx + 1
+                try:
+                    toast.set_order_number(num)
+                except RuntimeError:
+                    continue
+        except Exception as exc:
+            log_error(f"알림 순서 번호 표시 오류: {type(exc).__name__}: {exc}")
+
+    def _apply_notification_order_to_tasks(self, ordered, layer_id):
+        """드래그로 바뀐 알림 순서를 업무 순서 번호(sort)에 반영합니다. 번호가 있는 알림만 대상."""
+        numbered = []
+        for toast in ordered:
+            num = self._toast_sort_number(toast)
+            if num is not None:
+                numbered.append((toast, num))
+        if len(numbered) < 2:
+            return False
+        values = sorted(num for _, num in numbered)
+        changed = False
+        try:
+            with layer_context(layer_id), db_session() as con:
+                for (toast, old), new in zip(numbered, values):
+                    if old == new:
+                        continue
+                    kind, tid = toast.task_key
+                    if kind == "daily":
+                        con.execute("UPDATE daily_tasks SET sort=?, dirty=1 WHERE id=?", (new, tid))
+                    else:
+                        row = con.execute("SELECT task_id FROM occurrences WHERE id=?", (tid,)).fetchone()
+                        if row is not None:
+                            con.execute("UPDATE tasks SET sort=?, dirty=1 WHERE id=?", (new, row["task_id"]))
+                    changed = True
+        except Exception as exc:
+            log_error(f"알림 순서를 업무 순서에 반영 오류: {type(exc).__name__}: {exc}")
+            return False
+        return changed
+
+    def _order_notifications_for_layout(self, toasts):
+        """알림 표시 순서(알림 버튼에 가까운 순서)를 정합니다.
+
+        1) 업무 순서 번호(sort)가 있는 알림은 그 번호 오름차순으로 먼저 놓습니다.
+        2) 번호가 없는 알림은 기존처럼 완료 알림을 뒤로 하고, 사용자가 알림을 직접 끌어 바꾼
+           저장 순서(notification_orders)가 있으면 그 순서를 따릅니다.
         """
         if not toasts:
             return []
@@ -11118,16 +11590,21 @@ class SmartWorkManager(QMainWindow):
         else:
             default_order = sorted(toasts, key=lambda t: t.current_status == PersistentNotification.STATUS_DONE)
 
-        layer_key = str(getattr(toasts[0], "layer_id", ACTIVE_LAYER_ID))
-        saved = self.notification_orders.get(layer_key)
-        if not isinstance(saved, list) or not saved:
-            return default_order
-
-        rank = {str(key): index for index, key in enumerate(saved)}
-        existing = [item for item in default_order if self._notification_order_key(item) in rank]
-        new_items = [item for item in default_order if self._notification_order_key(item) not in rank]
-        existing.sort(key=lambda item: rank[self._notification_order_key(item)])
-        return new_items + existing
+        sort_of = {id(t): self._toast_sort_number(t) for t in default_order}
+        numbered = [t for t in default_order if sort_of[id(t)] is not None]
+        rest = [t for t in default_order if sort_of[id(t)] is None]
+        numbered.sort(key=lambda t: sort_of[id(t)])
+        if not numbered:
+            layer_key = str(getattr(toasts[0], "layer_id", ACTIVE_LAYER_ID))
+            saved = self.notification_orders.get(layer_key)
+            if not isinstance(saved, list) or not saved:
+                return rest
+            rank = {str(key): index for index, key in enumerate(saved)}
+            existing = [item for item in rest if self._notification_order_key(item) in rank]
+            new_items = [item for item in rest if self._notification_order_key(item) not in rank]
+            existing.sort(key=lambda item: rank[self._notification_order_key(item)])
+            return new_items + existing
+        return numbered + rest
 
     def _layout_targets(self, toasts):
         """현재 배치 방식(한 줄 / 쌓기)에 맞는 [(알림창, 자리)] 를 입력 순서대로 돌려줍니다."""
@@ -11177,6 +11654,7 @@ class SmartWorkManager(QMainWindow):
             log_error(f"알림창 맨 앞으로 올리기 오류: {type(exc).__name__}: {exc}")
 
     def reposition_notifications(self):
+        self._refresh_notification_order_numbers()
         if self.toast_collapsed or self._toast_animating:
             return
         toasts = [t for t in reversed(self.persistent_notifications) if t.isVisible()]
@@ -11242,6 +11720,7 @@ class SmartWorkManager(QMainWindow):
 
     def update_hub(self):
         """알림이 하나라도 있을 때만 버튼을 보여 주고, 개수/긴급 표시를 갱신합니다."""
+        self._refresh_notification_order_numbers()
         alive = []
         for toast in self._layer_toasts():
             try:
