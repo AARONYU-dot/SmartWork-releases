@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.10"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.11"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -1790,13 +1790,12 @@ def reminder_is_due(r, now, repeat_each_day=False):
     """지금 이 업무의 (재)알림을 울려야 하면 True.
     repeat_each_day=True인 반복 업무는 마지막 알림이 전날 이전이면 새 날짜의 최초 알림으로 취급합니다.
     - 알림 시간 전에는 울리지 않음
+    - 최초 알림(last_reminded_at 없음)은 알림 시간 이후라면 종료 시각과 무관하게 즉시 울림
     - 종료 시각은 당일 재알림(간격 > 0)에만 적용
     - 같은 날에는 재알림 간격을 따르고, 다음 날에는 같은 시간에 다시 시작"""
     current_hm = now.strftime("%H:%M")
     interval = int(r["reminder_interval"] or 0)
     if current_hm < safe_hm(r["due_time"], "09:00"):
-        return False
-    if interval > 0 and current_hm > safe_hm(r["reminder_until"], "18:00"):
         return False
     last = r["last_reminded_at"]
     if repeat_each_day and str(last or "")[:10] != now.date().isoformat():
@@ -1804,6 +1803,8 @@ def reminder_is_due(r, now, repeat_each_day=False):
     if not last:
         return True
     if interval <= 0:
+        return False
+    if current_hm > safe_hm(r["reminder_until"], "18:00"):
         return False
     try:
         last_dt = datetime.fromisoformat(last)
@@ -6942,7 +6943,11 @@ class SmartWorkManager(QMainWindow):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.timer_tick)
         self.timer.start(15000)
-        log_error("알림 타이머 시작: 15초 간격")
+        self._reminder_clock_timer = QTimer(self)
+        self._reminder_clock_timer.timeout.connect(self._reminder_clock_tick)
+        self._reminder_clock_timer.start(1000)
+        log_error("알림 타이머 시작: 1초 분경계 확인 + 15초 주기 확인")
+        QTimer.singleShot(0, self.timer_tick)
         self._start_sync_timers()
 
     def _fit_to_screen(self):
@@ -7073,7 +7078,7 @@ class SmartWorkManager(QMainWindow):
         refresh_btn.setObjectName("headerRefreshBtn")
         refresh_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         refresh_btn.setToolTip("새로고침")
-        refresh_btn.clicked.connect(self.refresh_all)
+        refresh_btn.clicked.connect(self.refresh_manual)
         self.refresh_btn = refresh_btn
         header.addWidget(refresh_btn)
         self.openclaw_btn = QPushButton("🤖  AI 비서")
@@ -7335,11 +7340,11 @@ class SmartWorkManager(QMainWindow):
         self._sync_login_box.setDirection(QBoxLayout.TopToBottom if want else QBoxLayout.LeftToRight)
 
     def _on_openclaw_tasks_changed(self, layer_id):
-        self.last_reminder_minute = None
         if not layer_id or layer_id == ACTIVE_LAYER_ID:
             self.refresh_all()
         if layer_id:
             self.refresh_stage_toasts(layer_id)
+        self.check_reminders_now(layer_id=layer_id or ACTIVE_LAYER_ID, ensure=True)
 
     def _build_sidebar(self):
         side = QFrame()
@@ -7505,6 +7510,7 @@ class SmartWorkManager(QMainWindow):
         if getattr(self, "openclaw_drawer", None) is not None:
             self.openclaw_drawer.on_layer_switched()
         self.apply_layer_to_notifications()
+        self.check_reminders_now(layer_id=layer_id, ensure=True)
         log_error(f"레이어 전환: {layer_id} ({self.layer_name(layer_id)})")
 
     def add_layer(self, name, parent=None):
@@ -8026,10 +8032,10 @@ class SmartWorkManager(QMainWindow):
             if active:
                 self.sync_result_label.setText(f"마지막 동기화 {stamp} · 서버에서 {pulled}건 받음, 서버로 {pushed}건 올림")
             if pulled:
-                self.last_reminder_minute = None   # 바뀐 내용을 다음 타이머에서 알림에 바로 반영
                 if active:
                     self.refresh_all()   # 웹 등에서 바뀐 내용을 화면과 알림에 바로 반영
                 self.refresh_stage_toasts(lid)   # 웹에서 바뀐 단계/완료를 떠 있는 단계 알림창에도 반영
+                self.check_reminders_now(layer_id=lid, ensure=True)
         else:
             message = result.get("message") or "동기화에 실패했습니다."
             if active:
@@ -8161,8 +8167,8 @@ class SmartWorkManager(QMainWindow):
         with db_session() as con:
             saved_id = stage_task_save(con, task_id, fields, stages)
             saved = stage_task_load(con, saved_id)
-        self.last_reminder_minute = None
         self._stage_after_change(saved_id, current_layer_id(), saved)
+        self.check_reminders_now(layer_id=current_layer_id())
         QMessageBox.information(self, "저장 완료",
                                 "단계별 업무를 수정했습니다." if task_id else
                                 "단계별 업무를 등록했습니다. 알림 시간이 되면 단계 알림창이 뜹니다.")
@@ -8172,6 +8178,8 @@ class SmartWorkManager(QMainWindow):
             stage_task_set_done(con, task_id, done)
             task = stage_task_load(con, task_id)
         self._stage_after_change(task_id, current_layer_id(), task)
+        if not done:
+            self.check_reminders_now(layer_id=current_layer_id())
 
     def delete_stage_task(self, task_id):
         if QMessageBox.question(self, "삭제 확인", "이 단계별 업무와 모든 단계·메모를 삭제할까요?") != QMessageBox.Yes:
@@ -9803,6 +9811,7 @@ class SmartWorkManager(QMainWindow):
         self.set_daily_view_date(date(saved_day.year(), saved_day.month(), saved_day.day()), refresh=False)
         self.refresh_all()
         self.daily_dialog.accept()   # 등록 창 닫기
+        self.check_reminders_now(layer_id=ACTIVE_LAYER_ID)
         QMessageBox.information(self, "저장 완료", "수정했습니다." if edit_id else
                                 ("계속 업무를 등록했습니다. 완료할 때까지 매 근무일 자동으로 올라옵니다." if carry else
                                  "기간 업무를 등록했습니다." if end_text else "당일 업무를 등록했습니다."))
@@ -9962,7 +9971,11 @@ class SmartWorkManager(QMainWindow):
                             (task_id,))
         self.compact_day_order(target_date=self.daily_view_date,
                                uncompleted_ident=(None if done else ("daily", int(task_id))))
-        QTimer.singleShot(0, self.refresh_all)
+        def _after():
+            self.refresh_all()
+            if not done:
+                self.check_reminders_now(layer_id=ACTIVE_LAYER_ID)
+        QTimer.singleShot(0, _after)
 
     def delete_daily_task(self, task_id):
         if QMessageBox.question(self, "삭제 확인", "이 당일 업무를 삭제할까요?") != QMessageBox.Yes:
@@ -10386,6 +10399,13 @@ class SmartWorkManager(QMainWindow):
         self.monthday_spin.setEnabled(freq == "monthly")
         self.interval_days_spin.setEnabled(freq == "interval")
         self.start_date_edit.setEnabled(freq == "interval")
+
+    def refresh_manual(self):
+        """상단 새로고침 버튼: 화면·알림을 즉시 갱신하고, 온라인 동기화가 켜져 있으면 백그라운드로 동기화합니다."""
+        self.refresh_all()
+        self.check_reminders_now(layer_id=ACTIVE_LAYER_ID, ensure=True)
+        if self._sync_ready() and not self.sync_busy:
+            self.start_sync(manual=False)
 
     def refresh_all(self):
         ensure_occurrences(35)
@@ -10900,11 +10920,20 @@ class SmartWorkManager(QMainWindow):
         with db_session() as con:
             if enabled:
                 con.execute("UPDATE tasks SET enabled=1 WHERE id=?", (task_id,))
+                con.execute(
+                    "UPDATE occurrences SET last_reminded_at=NULL "
+                    "WHERE task_id=? AND status!='완료' AND due_date>=?",
+                    (task_id, date.today().isoformat()),
+                )
             else:
                 con.execute("UPDATE tasks SET enabled=0, sort=NULL WHERE id=?", (task_id,))
         if not enabled:
             self.compact_day_order(target_date=date.today())
-        QTimer.singleShot(0, self.refresh_all)
+        def _after():
+            self.refresh_all()
+            if enabled:
+                self.check_reminders_now(layer_id=ACTIVE_LAYER_ID, ensure=True)
+        QTimer.singleShot(0, _after)
 
     def set_occurrence_status(self, occurrence_id, done):
         task_id = None
@@ -10921,6 +10950,8 @@ class SmartWorkManager(QMainWindow):
                             (occurrence_id,))
         self.compact_day_order(target_date=date.today(),
                                uncompleted_ident=(None if done or task_id is None else ("occurrence", task_id)))
+        if not done:
+            self.check_reminders_now(layer_id=ACTIVE_LAYER_ID)
         self.refresh_after_status_change()
 
     def _append_row(self, table, values, row_id):
@@ -10985,6 +11016,16 @@ class SmartWorkManager(QMainWindow):
                         # 주기/일정/시간이 바뀌었으니 오늘 이후 미완료 예정은 지우고 다시 생성
                         con.execute("DELETE FROM occurrences WHERE task_id=? AND status!='완료' AND due_date>=?",
                                     (edit_id, date.today().isoformat()))
+                    else:
+                        old_remind = (int(old["reminder_interval"] or 0), str(old["reminder_until"] or ""),
+                                      int(old["enabled"] or 0), int(old["holiday_alert"] or 0),
+                                      int(old["repeat_until_done"] or 0))
+                        if old_remind != (values[7], values[8], values[9], values[11], values[14]):
+                            con.execute(
+                                "UPDATE occurrences SET last_reminded_at=NULL "
+                                "WHERE task_id=? AND status!='완료' AND due_date>=?",
+                                (edit_id, date.today().isoformat()),
+                            )
                     if end_text and end_text != str(old["end_date"] or ""):
                         # 종료일 이후의 미완료 예정 회차는 지움
                         con.execute("DELETE FROM occurrences WHERE task_id=? AND status!='완료' AND due_date>?",
@@ -10998,6 +11039,7 @@ class SmartWorkManager(QMainWindow):
         self.clear_task_form()
         self.refresh_all()
         self.task_dialog.accept()   # 등록 창 닫기
+        self.check_reminders_now(layer_id=ACTIVE_LAYER_ID, ensure=True)
         QMessageBox.information(self, "저장 완료", "수정했습니다." if edit_id else "업무를 등록했습니다.")
 
     def open_task_dialog(self):
@@ -11099,6 +11141,8 @@ class SmartWorkManager(QMainWindow):
                     if row is not None:
                         uncompleted_ident = ("occurrence", int(row["task_id"]))
         self.compact_day_order(target_date=self.dash_date, uncompleted_ident=uncompleted_ident)
+        if not done:
+            self.check_reminders_now(layer_id=ACTIVE_LAYER_ID)
         self.refresh_after_status_change()
 
     def open_task_settings(self, key):
@@ -11143,6 +11187,33 @@ class SmartWorkManager(QMainWindow):
             QMessageBox.information(self, r["title"],
                 f"{when}\n시간: {r['due_time']}\n분류: {r['category'] or ''}\n상태: {r['status']}\n\n{r['detail'] or ''}")
 
+    def _reminder_clock_tick(self):
+        """매초 시각을 확인해 분이 바뀌는 즉시(1초 이내) 예정 알림을 띄웁니다."""
+        try:
+            now = datetime.now()
+            minute_key = now.strftime("%Y-%m-%d %H:%M")
+            if self.last_reminder_minute != minute_key:
+                self.timer_tick()
+        except Exception as exc:
+            log_error(f"분 경계 알림 확인 오류: {type(exc).__name__}: {exc}")
+
+    def check_reminders_now(self, layer_id=None, now=None, ensure=False):
+        """업무 생성·수정·미완료 전환·동기화 직후에 타이머를 기다리지 않고
+        지금 알림 조건을 만족하는 반복/당일/단계별 업무 알림을 즉시 띄웁니다."""
+        try:
+            now = now or datetime.now()
+            self.expire_past_notifications()
+            layer_ids = [layer["id"] for layer in list(self.layers)] if layer_id is None else [layer_id]
+            for lid in layer_ids:
+                try:
+                    with layer_context(lid):
+                        self._layer_reminders(now, new_minute=False, ensure=ensure)
+                except Exception as exc:
+                    log_error(f"즉시 알림 확인 오류({lid}): {type(exc).__name__}: {exc}")
+            self.refresh_notification_states()
+        except Exception as exc:
+            log_error(f"check_reminders_now 오류: {type(exc).__name__}: {exc}")
+
     def timer_tick(self):
         try:
             now = datetime.now()
@@ -11168,59 +11239,62 @@ class SmartWorkManager(QMainWindow):
             log_error(f"timer_tick 오류: {type(exc).__name__}: {exc}")
             print("Timer error:", exc)
 
-    def _layer_reminders(self, now, new_minute):
-        """지금 layer_context 로 선택된 레이어의 반복/당일 업무 알림을 확인합니다."""
-        if new_minute:
+    def _layer_reminders(self, now, new_minute, ensure=False):
+        """지금 layer_context 로 선택된 레이어의 반복/당일/단계별 업무 알림을 확인합니다."""
+        if new_minute or ensure:
             ensure_occurrences(35)
             self.close_rolled_carry_toasts()
-            today = date.today()
-            self.close_previous_day_continued_toasts(today)
-            with db_session() as con:
-                rows = con.execute("""
-                    SELECT o.id, o.due_date, o.status, o.last_reminded_at,
-                           t.title, t.detail, t.frequency, t.due_time, t.reminder_interval, t.reminder_until,
-                           t.holiday_alert, t.interval_days, t.repeat_until_done, t.sort AS sort
-                    FROM occurrences o JOIN tasks t ON t.id=o.task_id
-                    WHERE (o.due_date BETWEEN ? AND ? OR (t.repeat_until_done=1 AND o.due_date<?))
-                      AND o.status!='완료' AND t.enabled=1 AND o.notify_done=0
-                      AND (COALESCE(t.end_date,'')='' OR o.due_date<=t.end_date)
-                """, (today.isoformat(), (today + timedelta(days=35)).isoformat(), today.isoformat())).fetchall()
-                due_rows = []
-                for r in rows:
-                    due_day = date.fromisoformat(r["due_date"])
-                    alert_day = alert_date_for(due_day, bool(r["holiday_alert"]))
-                    continuing = bool(r["repeat_until_done"])
-                    if alert_day > today:
-                        continue
-                    if alert_day < today and not continuing:
-                        continue
-                    # 주말·공휴일은 '주말·공휴일에도 알림'을 켠 업무만 계속 알립니다.
-                    if continuing and not r["holiday_alert"] and is_non_working_day(today):
-                        continue
-                    if reminder_is_due(r, now, repeat_each_day=continuing):
-                        due_rows.append(r)
-                # 알림도 업무 순서 번호(sort) 순으로 울리도록 정렬합니다(번호 없는 업무는 뒤에).
-                due_rows.sort(key=lambda r: (sort_number(r["sort"]) is None, sort_number(r["sort"]) or 0,
-                                             str(r["due_time"] or ""), str(r["title"] or "")))
-                if due_rows:
-                    log_error("반복업무 알림 대상: " + ", ".join(
-                        f"id={r['id']} title={r['title']}" for r in due_rows
-                    ))
-                for r in due_rows:
-                    con.execute("UPDATE occurrences SET last_reminded_at=? WHERE id=?",
-                                (now.isoformat(timespec="seconds"), r["id"]))
-            for r in due_rows:
-                due_day = date.fromisoformat(r["due_date"])
-                move_note = f"\n원래 예정일: {due_day.isoformat()}" if due_day != today else ""
-                message = f"{r['title']}{move_note}"
-                frequency_label = (f"{task_interval_days(r)}일마다" if r["frequency"] == "interval"
-                                   else FREQ_LABELS.get(r["frequency"], "반복"))
-                self.show_persistent_notification(
-                    f"SmartWorkManager - {frequency_label} 업무 알림", message,
-                    "occurrence", int(r["id"])
-                )
+            self.close_previous_day_continued_toasts(now.date())
+        self.check_recurring_task_reminders(now)
         self.check_daily_task_reminders(now)
         self.check_stage_task_reminders(now)   # 단계별 업무: 당일 업무와 같은 규칙, 알림창은 별도
+
+    def check_recurring_task_reminders(self, now):
+        today = now.date()
+        with db_session() as con:
+            rows = con.execute("""
+                SELECT o.id, o.due_date, o.status, o.last_reminded_at,
+                       t.title, t.detail, t.frequency, t.due_time, t.reminder_interval, t.reminder_until,
+                       t.holiday_alert, t.interval_days, t.repeat_until_done, t.sort AS sort
+                FROM occurrences o JOIN tasks t ON t.id=o.task_id
+                WHERE (o.due_date BETWEEN ? AND ? OR (t.repeat_until_done=1 AND o.due_date<?))
+                  AND o.status!='완료' AND t.enabled=1 AND o.notify_done=0
+                  AND (COALESCE(t.end_date,'')='' OR o.due_date<=t.end_date)
+            """, (today.isoformat(), (today + timedelta(days=35)).isoformat(), today.isoformat())).fetchall()
+            due_rows = []
+            for r in rows:
+                due_day = date.fromisoformat(r["due_date"])
+                alert_day = alert_date_for(due_day, bool(r["holiday_alert"]))
+                continuing = bool(r["repeat_until_done"])
+                if alert_day > today:
+                    continue
+                if alert_day < today and not continuing:
+                    continue
+                # 주말·공휴일은 '주말·공휴일에도 알림'을 켠 업무만 계속 알립니다.
+                if continuing and not r["holiday_alert"] and is_non_working_day(today):
+                    continue
+                if reminder_is_due(r, now, repeat_each_day=continuing):
+                    due_rows.append(r)
+            # 알림도 업무 순서 번호(sort) 순으로 울리도록 정렬합니다(번호 없는 업무는 뒤에).
+            due_rows.sort(key=lambda r: (sort_number(r["sort"]) is None, sort_number(r["sort"]) or 0,
+                                         str(r["due_time"] or ""), str(r["title"] or "")))
+            if due_rows:
+                log_error("반복업무 알림 대상: " + ", ".join(
+                    f"id={r['id']} title={r['title']}" for r in due_rows
+                ))
+            for r in due_rows:
+                con.execute("UPDATE occurrences SET last_reminded_at=? WHERE id=?",
+                            (now.isoformat(timespec="seconds"), r["id"]))
+        for r in due_rows:
+            due_day = date.fromisoformat(r["due_date"])
+            move_note = f"\n원래 예정일: {due_day.isoformat()}" if due_day != today else ""
+            message = f"{r['title']}{move_note}"
+            frequency_label = (f"{task_interval_days(r)}일마다" if r["frequency"] == "interval"
+                               else FREQ_LABELS.get(r["frequency"], "반복"))
+            self.show_persistent_notification(
+                f"SmartWorkManager - {frequency_label} 업무 알림", message,
+                "occurrence", int(r["id"])
+            )
 
     def close_rolled_carry_toasts(self):
         """날짜가 넘어간 '계속 업무'의 어제 알림창은 닫아, 오늘 같은 시간에 새 알림이 울리게 합니다."""
@@ -11278,7 +11352,7 @@ class SmartWorkManager(QMainWindow):
                 log_error(f"지난 알림 정리 오류: {type(exc).__name__}: {exc}")
 
     def check_daily_task_reminders(self, now):
-        today = date.today()
+        today = now.date()
         today_text = today.isoformat()
         with db_session() as con:
             rows = con.execute("""SELECT * FROM daily_tasks
@@ -11354,8 +11428,12 @@ class SmartWorkManager(QMainWindow):
                         existing._free_pos = None
                         with layer_context(lid):
                             update_active_notification_pos(task_kind, task_id, None, None)
+                        self._refresh_notification_order_numbers()
                         self.reposition_notifications()
                     self.update_hub()
+                    if lid == ACTIVE_LAYER_ID and getattr(existing, "collapsed", False):
+                        self._toast_pending_expand = True
+                        self._flush_pending_expand()
                     return
             if len(self.layers) > 1:
                 title = f"[{self.layer_name(lid)}] {title}"   # 어느 레이어의 알림인지 표시
@@ -11363,6 +11441,7 @@ class SmartWorkManager(QMainWindow):
             self._create_toast(title, message, task_kind, task_id,
                                status=status, completed_at=completed_at, layer_id=lid)
             log_error(f"알림창 표시 요청: layer={lid}, kind={task_kind}, id={task_id}, title={title}")
+            self._refresh_notification_order_numbers()
             self.reposition_notifications()
             self.update_hub()
             self._flush_pending_expand()   # 숨겨 둔 상태였다면 새 알림과 함께 촤라락 펼침
@@ -12242,8 +12321,15 @@ class SmartWorkManager(QMainWindow):
     def set_task_holiday_alert(self, task_id, enabled):
         with db_session() as con:
             con.execute("UPDATE tasks SET holiday_alert=? WHERE id=?", (int(enabled), task_id))
-        self.last_reminder_minute = None  # 바뀐 설정을 다음 타이머에서 바로 반영
-        QTimer.singleShot(0, self.refresh_all)
+            con.execute(
+                "UPDATE occurrences SET last_reminded_at=NULL "
+                "WHERE task_id=? AND status!='완료' AND due_date>=?",
+                (task_id, date.today().isoformat()),
+            )
+        def _after():
+            self.refresh_all()
+            self.check_reminders_now(layer_id=ACTIVE_LAYER_ID, ensure=True)
+        QTimer.singleShot(0, _after)
 
     def startup_info(self):
         currently_enabled = is_startup_enabled()

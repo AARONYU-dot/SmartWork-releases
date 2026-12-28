@@ -626,6 +626,35 @@ class SyncEngine:
                 if self._norm(values, fields) != self._norm(local, fields):
                     sets = ", ".join(f"{f}=?" for f in fields)
                     con.execute(f"UPDATE {table} SET {sets} WHERE id=?", tuple(values[f] for f in fields) + (local["id"],))
+                    if table == "daily_tasks":
+                        cols = {c["name"] for c in con.execute("PRAGMA table_info(daily_tasks)")}
+                        if "last_reminded_at" in cols:
+                            was_done = (local["status"] == "완료")
+                            now_pending = (values.get("status") != "완료")
+                            sched_fields = ("due_date", "end_date", "due_time", "reminder_interval", "reminder_until")
+                            sched_changed = any(
+                                self._norm(values, [k]) != self._norm(local, [k]) for k in sched_fields
+                            )
+                            if (was_done and now_pending) or (now_pending and sched_changed):
+                                con.execute("UPDATE daily_tasks SET last_reminded_at=NULL WHERE id=?", (local["id"],))
+                    elif table == "tasks":
+                        occ_cols = {c["name"] for c in con.execute("PRAGMA table_info(occurrences)")}
+                        if {"task_id", "status", "due_date"} <= occ_cols:
+                            sched_fields = ("frequency", "weekday", "monthday", "due_time", "interval_days", "start_date")
+                            remind_fields = ("reminder_interval", "reminder_until", "enabled", "holiday_alert", "repeat_until_done")
+                            if any(self._norm(values, [k]) != self._norm(local, [k]) for k in sched_fields):
+                                con.execute(
+                                    "DELETE FROM occurrences WHERE task_id=? AND status!='완료' AND due_date>=?",
+                                    (local["id"], datetime.now().date().isoformat()),
+                                )
+                            elif "last_reminded_at" in occ_cols and any(
+                                self._norm(values, [k]) != self._norm(local, [k]) for k in remind_fields
+                            ):
+                                con.execute(
+                                    "UPDATE occurrences SET last_reminded_at=NULL "
+                                    "WHERE task_id=? AND status!='완료' AND due_date>=?",
+                                    (local["id"], datetime.now().date().isoformat()),
+                                )
                     con.execute(f"UPDATE {table} SET dirty=0 WHERE id=?", (local["id"],))
                     pulled += 1
                 continue
@@ -666,9 +695,13 @@ class SyncEngine:
                     if status == "완료":
                         con.execute("UPDATE occurrences SET status=?, completed_at=? WHERE id=?",
                                     (status, completed_at, local["id"]))
-                    else:  # 미완료로 되돌림: 재알림 기록도 초기화(PC 프로그램에서 되돌릴 때와 동일)
-                        con.execute("UPDATE occurrences SET status=?, completed_at=NULL, last_reminded_at=NULL WHERE id=?",
-                                    (status, local["id"]))
+                    else:  # 미완료로 되돌림: 재알림/알림완료 기록도 초기화(PC 프로그램에서 되돌릴 때와 동일)
+                        occ_cols = {c["name"] for c in con.execute("PRAGMA table_info(occurrences)")}
+                        extra = ", notify_done=0, notify_done_at=NULL" if "notify_done" in occ_cols else ""
+                        con.execute(
+                            f"UPDATE occurrences SET status=?, completed_at=NULL, last_reminded_at=NULL{extra} WHERE id=?",
+                            (status, local["id"]),
+                        )
                     con.execute("UPDATE occurrences SET dirty=0 WHERE id=?", (local["id"],))
                     pulled += 1
             elif status == "완료":
@@ -829,8 +862,28 @@ class SyncEngine:
         """서버(웹)의 내용을 이 PC에 반영합니다. 이 PC의 첨부파일/알림창 위치 등은 그대로 둡니다."""
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         created = n.get("created_at") or now
-        exists = con.execute("SELECT 1 FROM stage_tasks WHERE id=?", (tid,)).fetchone()
+        exists = con.execute(
+            "SELECT due_date, end_date, due_time, reminder_interval, reminder_until, notify_enabled "
+            "FROM stage_tasks WHERE id=?",
+            (tid,),
+        ).fetchone()
+        stage_sched_changed = False
         if exists:
+            stage_sched_changed = (
+                str(exists["due_date"] or ""),
+                str(exists["end_date"] or ""),
+                str(exists["due_time"] or ""),
+                int(exists["reminder_interval"] or 0),
+                str(exists["reminder_until"] or ""),
+                int(exists["notify_enabled"] or 0),
+            ) != (
+                str(n["due_date"] or ""),
+                str(n["end_date"] or ""),
+                str(n["due_time"] or ""),
+                int(n["reminder_interval"] or 0),
+                str(n["reminder_until"] or ""),
+                1 if n["notify_enabled"] else 0,
+            )
             con.execute("""UPDATE stage_tasks SET title=?, detail=?, category=?, due_date=?, end_date=?, due_time=?,
                            reminder_interval=?, reminder_until=?, notify_enabled=?, updated_at=? WHERE id=?""",
                         (n["title"], n["detail"], n["category"], n["due_date"], n["end_date"], n["due_time"],
@@ -854,7 +907,7 @@ class SyncEngine:
             was_done = bool(sset["task_completed"])
             con.execute("UPDATE task_stage_sets SET task_completed=?, task_completed_at=?, updated_at=? WHERE id=?",
                         (1 if n["task_completed"] else 0, n["task_completed_at"], now, set_id))
-        if was_done and not n["task_completed"]:
+        if (was_done and not n["task_completed"]) or (not n["task_completed"] and stage_sched_changed):
             con.execute("UPDATE stage_tasks SET last_reminded_at=NULL WHERE id=?", (tid,))   # 다시 알림 대상
         old = {str(r["id"]): r for r in con.execute("SELECT * FROM task_stages WHERE stage_set_id=?", (set_id,)).fetchall()}
         keep = set()
