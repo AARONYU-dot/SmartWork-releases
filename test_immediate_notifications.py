@@ -339,6 +339,95 @@ class ImmediateNotificationUITests(unittest.TestCase):
                     self.assertEqual(len(ticks), 1)
                 finally:
                     win.timer_tick = orig_tick
+
+                # 6) 종 배지 개수는 '미완료 알림'만 집계하고, 완료 전환 시 즉시 줄어야 함 + 순번 중복 금지
+                # 기존 알림 정리 후 08:30 당일 2건(sort=1, sort=None)과 23:59 당일 1건(sort=2) 생성
+                for t in list(win.persistent_notifications):
+                    t.dismissed_by_user = True
+                    t.close()
+                self._pump()
+                with sw.db_session() as con:
+                    con.execute("DELETE FROM daily_tasks")
+                    con.execute("DELETE FROM occurrences")
+                    con.execute("DELETE FROM tasks")
+                    con.execute("DELETE FROM active_notifications")
+                    c1 = con.execute(
+                        """INSERT INTO daily_tasks(due_date, title, detail, category, due_time, reminder_interval, reminder_until, status, sort, created_at)
+                           VALUES(?, '1번 업무', '', '', '00:00', 0, '23:59', '미완료', 1, ?)""",
+                        (today_text, now.isoformat(timespec="seconds")),
+                    ).lastrowid
+                    con.execute(
+                        """INSERT INTO daily_tasks(due_date, title, detail, category, due_time, reminder_interval, reminder_until, status, sort, created_at)
+                           VALUES(?, '2번 미래시각 업무', '', '', '23:59', 0, '23:59', '미완료', 2, ?)""",
+                        (today_text, now.isoformat(timespec="seconds")),
+                    )
+                    c3 = con.execute(
+                        """INSERT INTO daily_tasks(due_date, title, detail, category, due_time, reminder_interval, reminder_until, status, sort, created_at)
+                           VALUES(?, '3번 업무', '', '', '00:00', 0, '23:59', '미완료', 3, ?)""",
+                        (today_text, now.isoformat(timespec="seconds")),
+                    ).lastrowid
+                    c4 = con.execute(
+                        """INSERT INTO daily_tasks(due_date, title, detail, category, due_time, reminder_interval, reminder_until, status, sort, created_at)
+                           VALUES(?, '4번 번호없음 업무', '', '', '00:00', 0, '23:59', '미완료', NULL, ?)""",
+                        (today_text, now.isoformat(timespec="seconds")),
+                    ).lastrowid
+                win.check_reminders_now(
+                    layer_id=sw.ACTIVE_LAYER_ID,
+                    now=datetime(now.year, now.month, now.day, 8, 40, 0),
+                )
+                self._pump()
+                # 00:00 인 3건만 알림 생성 (23:59 업무가 2번이므로 배지는 1, 3, 4 여야 하며 중복 3,3 금지)
+                by_key = {t.task_key: t for t in win.persistent_notifications}
+                self.assertEqual(set(by_key.keys()), {("daily", c1), ("daily", c3), ("daily", c4)})
+                self.assertEqual(by_key[("daily", c1)].order_number, 1)
+                self.assertEqual(by_key[("daily", c3)].order_number, 3)
+                self.assertEqual(by_key[("daily", c4)].order_number, 4)
+                self.assertEqual(win.toast_hub.count, 3)
+                self.assertEqual(win.toast_hub.total_count, 3)
+
+                # 같은 업무로 알림 표시를 다시 요청해도 중복 알림창이 생기지 않아야 함
+                win.show_persistent_notification("중복 테스트", "1번 업무", "daily", c1)
+                self._pump()
+                self.assertEqual(len(win.persistent_notifications), 3)
+                self.assertEqual(win.toast_hub.count, 3)
+
+                # c3 완료 처리 → 알림창은 유지되지만 완료 배지 숨김, 종 배지 카운트는 미완료 2개로 즉시 감소
+                win.set_status_from_card(f"daily:{c3}", True)
+                self._pump()
+                self.assertEqual(win.toast_hub.count, 2)
+                self.assertEqual(win.toast_hub.total_count, 3)
+                self.assertIsNone(by_key[("daily", c3)].order_number)
+                self.assertEqual(by_key[("daily", c1)].order_number, 1)
+                self.assertEqual(by_key[("daily", c4)].order_number, 3)
+
+                # 미완료 반복 업무를 비활성화(알림 끔)하면 유령 알림창이 자동으로 닫혀야 함
+                with sw.db_session() as con:
+                    rt_id = con.execute(
+                        """INSERT INTO tasks(title, detail, category, frequency, weekday, monthday, due_time,
+                                             reminder_interval, reminder_until, enabled, end_date, holiday_alert,
+                                             interval_days, start_date, repeat_until_done, created_at)
+                           VALUES('비활성 테스트 반복', '', '', 'daily', 0, 1, '00:00', 0, '23:59', 1, '', 1, 1, '', 0, ?)""",
+                        (now.isoformat(timespec="seconds"),),
+                    ).lastrowid
+                win.check_reminders_now(
+                    layer_id=sw.ACTIVE_LAYER_ID,
+                    now=datetime(now.year, now.month, now.day, 8, 40, 0),
+                    ensure=True,
+                )
+                self._pump()
+                with sw.db_session() as con:
+                    rocc_id = int(con.execute(
+                        "SELECT id FROM occurrences WHERE task_id=? AND due_date=?",
+                        (rt_id, today_text),
+                    ).fetchone()["id"])
+                self.assertIn(("occurrence", rocc_id), [t.task_key for t in win.persistent_notifications])
+                self.assertEqual(win.toast_hub.count, 3)
+                with sw.db_session() as con:
+                    con.execute("UPDATE tasks SET enabled=0, sort=NULL WHERE id=?", (rt_id,))
+                win.refresh_notification_states()
+                self._pump()
+                self.assertNotIn(("occurrence", rocc_id), [t.task_key for t in win.persistent_notifications])
+                self.assertEqual(win.toast_hub.count, 2)
             finally:
                 if win is not None:
                     for t in list(win.persistent_notifications):

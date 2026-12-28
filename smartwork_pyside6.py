@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.11"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.12"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -968,16 +968,25 @@ def ensure_occurrences(days_ahead=35, start=None):
 
 
 def fetch_task_status(task_kind, task_id):
-    """알림창이 가리키는 업무의 (상태, 완료시각)을 반환합니다. 업무가 삭제됐으면 None."""
-    table = "daily_tasks" if task_kind == "daily" else "occurrences"
-    extra = "" if task_kind == "daily" else ", notify_done, notify_done_at"
+    """알림창이 가리키는 업무의 (상태, 완료시각)을 반환합니다. 업무가 삭제됐거나 미완료 상태로 비활성화됐으면 None."""
     with db_session() as con:
-        row = con.execute(f"SELECT status, completed_at{extra} FROM {table} WHERE id=?", (task_id,)).fetchone()
+        if task_kind == "daily":
+            row = con.execute("SELECT status, completed_at FROM daily_tasks WHERE id=?", (task_id,)).fetchone()
+        else:
+            row = con.execute(
+                "SELECT o.status, o.completed_at, o.notify_done, o.notify_done_at, t.enabled "
+                "FROM occurrences o JOIN tasks t ON t.id=o.task_id WHERE o.id=?",
+                (task_id,),
+            ).fetchone()
     if not row:
         return None
-    if task_kind != "daily" and row["status"] != "완료" and row["notify_done"]:
-        # 알림창에서 '이번만 완료'를 누른 회차: 알림창에는 완료로 보이지만 DB 상태는 그대로 미완료
-        return ("완료", row["notify_done_at"])
+    if task_kind != "daily":
+        if row["status"] != "완료" and row["notify_done"]:
+            # 알림창에서 '이번만 완료'를 누른 회차: 알림창에는 완료로 보이지만 DB 상태는 그대로 미완료
+            return ("완료", row["notify_done_at"])
+        if not bool(row["enabled"]) and row["status"] != "완료":
+            # 반복 업무가 미완료 상태에서 비활성화(알림 끔)되면 오늘의 업무에서도 빠지므로 알림창도 닫습니다.
+            return None
     return (row["status"], row["completed_at"])
 
 
@@ -1506,6 +1515,7 @@ class NotificationHub(QWidget):
         self.on_moved = on_moved          # on_moved(final: bool)
         self.on_double = on_double        # 더블클릭: 알림을 세로 한 줄로 정리 / 해제
         self.count = 0
+        self.total_count = 0
         self.collapsed = False
         self._urgent = False
         self._blink_on = False
@@ -1544,9 +1554,11 @@ class NotificationHub(QWidget):
         self.move(x, y)
 
     # ---- 상태 ----
-    def set_state(self, count, collapsed, urgent):
-        """collapsed 가 None 이면 접힘 표시는 그대로 두고 개수/깜빡임만 갱신합니다."""
-        self.count = count
+    def set_state(self, count, collapsed, urgent, total_count=None):
+        """collapsed 가 None 이면 접힘 표시는 그대로 두고 개수/깜빡임만 갱신합니다.
+        count 는 미완료 알림 개수(배지 표시), total_count 는 완료 포함 전체 열린 알림창 개수입니다."""
+        self.count = max(0, int(count))
+        self.total_count = max(self.count, int(total_count)) if total_count is not None else self.count
         if collapsed is not None:
             self.collapsed = collapsed
         self._urgent = bool(urgent)
@@ -1562,8 +1574,13 @@ class NotificationHub(QWidget):
 
     def _refresh_tip(self):
         action = "눌러서 알림 모두 펼치기" if self.collapsed else "눌러서 알림 모두 숨기기"
+        done_count = max(0, self.total_count - self.count)
+        count_text = (
+            f"미완료 알림 {self.count}개 (완료 {done_count}개 포함 총 {self.total_count}개)"
+            if done_count > 0 else f"미완료 알림 {self.count}개"
+        )
         self.setToolTip(
-            f"알림 {self.count}개 · {action}\n"
+            f"{count_text} · {action}\n"
             "더블클릭: 알림을 세로 한 줄로 정리 / 해제\n"
             "알림창을 다른 알림 위로 끌어 놓으면 순서 변경\n"
             "빈 공간에 놓으면 알림창 위치 이동"
@@ -3118,6 +3135,10 @@ def compute_compacted_sort_updates(rows, uncompleted_ident=None):
         uid = int(uncompleted_ident[1])
         target = by_ident.get((ukind, uid))
         if target is not None and target in incomplete and target["sort"] is None:
+            # 기존에 번호가 없던 다른 미완료 업무가 있으면 그 뒤로 배치해 새치기·빈틈을 막습니다.
+            other_unnumbered = [it for it in incomplete if it["sort"] is None and it is not target]
+            other_unnumbered.sort(key=lambda it: (it["time"], it["title"], it["rid"]))
+            inc_numbered.extend(other_unnumbered)
             inc_numbered.append(target)
 
     updates = []
@@ -3137,6 +3158,74 @@ def compute_compacted_sort_updates(rows, uncompleted_ident=None):
         if it["sort"] is not None:
             updates.append((it["kind"], it["rid"], None))
     return updates
+
+
+def build_today_order_map(rows):
+    """오늘의 미완료 업무에 대해 '오늘의 업무' 화면과 동일한 1..N 우선순위 번호 맵을 만듭니다.
+
+    반환: {("daily", daily_id) 또는 ("occurrence", occurrence_id): rank(1..N)}
+    """
+    ordered = ordered_dashboard_items(rows, "order")
+    rank_map = {}
+    idx = 0
+    for r in ordered:
+        if r.get("status") == "완료":
+            continue
+        if r.get("kind") == "daily":
+            task_key = ("daily", int(r["rid"]))
+        else:
+            occ_id = r.get("occurrence_id")
+            if occ_id is None and str(r.get("key") or "").startswith("occ:"):
+                try:
+                    occ_id = int(str(r["key"]).split(":", 1)[1])
+                except ValueError:
+                    occ_id = None
+            if occ_id is None:
+                continue
+            task_key = ("occurrence", int(occ_id))
+        if task_key not in rank_map:
+            idx += 1
+            rank_map[task_key] = idx
+    return rank_map
+
+
+def compute_notification_order_numbers(top_to_bottom, rank_lookup, is_done_lookup):
+    """알림창(위→아래 순서)에 표시할 우선순위 번호를 계산합니다.
+
+    - 완료된 알림은 None(배지 숨김).
+    - 오늘의 업무 순번(rank_lookup)이 있으면 그 번호를 그대로 써서 '오늘의 업무'와 일치시킵니다.
+    - 순번 맵에 없는 미완료 알림(예: 이전 날짜부터 계속 알림 중인 반복 업무)은
+      이미 쓰인 번호와 절대 겹치지 않도록 (지금까지 나온 최대 번호 + 1)부터 유일한 번호를 부여합니다.
+    """
+    known = []
+    used = set()
+    max_num = 0
+    for toast in top_to_bottom:
+        if is_done_lookup(toast):
+            known.append(None)
+            continue
+        n = sort_number(rank_lookup(toast))
+        if n is not None and n not in used:
+            used.add(n)
+            if n > max_num:
+                max_num = n
+            known.append(n)
+        else:
+            known.append(None)
+    result = []
+    next_fallback = max_num
+    for toast, n in zip(top_to_bottom, known):
+        if is_done_lookup(toast):
+            result.append(None)
+        elif n is not None:
+            result.append(n)
+        else:
+            next_fallback += 1
+            while next_fallback in used:
+                next_fallback += 1
+            used.add(next_fallback)
+            result.append(next_fallback)
+    return result
 
 
 def order_notifications_top_to_bottom(toasts, sort_lookup, key_lookup, is_done_lookup, saved_keys=None):
@@ -8032,6 +8121,7 @@ class SmartWorkManager(QMainWindow):
             if active:
                 self.sync_result_label.setText(f"마지막 동기화 {stamp} · 서버에서 {pulled}건 받음, 서버로 {pushed}건 올림")
             if pulled:
+                self.compact_day_order(target_date=date.today(), layer_id=lid)
                 if active:
                     self.refresh_all()   # 웹 등에서 바뀐 내용을 화면과 알림에 바로 반영
                 self.refresh_stage_toasts(lid)   # 웹에서 바뀐 단계/완료를 떠 있는 단계 알림창에도 반영
@@ -9807,8 +9897,21 @@ class SmartWorkManager(QMainWindow):
                     self.create_daily_task_stage_snapshot(con, edit_id, selected_template_id)
         save_last_reminder_times(time_text, until_text)
         saved_day = self.daily_date_edit.date()
+        saved_date_obj = date(saved_day.year(), saved_day.month(), saved_day.day())
+        if edit_id:
+            if saved_date_obj > date.today():
+                for toast in list(self.persistent_notifications):
+                    try:
+                        if getattr(toast, "task_key", None) == ("daily", int(edit_id)) \
+                                and getattr(toast, "layer_id", ACTIVE_LAYER_ID) == ACTIVE_LAYER_ID:
+                            toast.dismissed_by_user = True
+                            toast.close()
+                    except RuntimeError:
+                        continue
+                delete_active_notification("daily", int(edit_id))
+            self.compact_day_order(target_date=date.today())
         self.clear_daily_form()
-        self.set_daily_view_date(date(saved_day.year(), saved_day.month(), saved_day.day()), refresh=False)
+        self.set_daily_view_date(saved_date_obj, refresh=False)
         self.refresh_all()
         self.daily_dialog.accept()   # 등록 창 닫기
         self.check_reminders_now(layer_id=ACTIVE_LAYER_ID)
@@ -11030,11 +11133,15 @@ class SmartWorkManager(QMainWindow):
                         # 종료일 이후의 미완료 예정 회차는 지움
                         con.execute("DELETE FROM occurrences WHERE task_id=? AND status!='완료' AND due_date>?",
                                     (edit_id, end_text))
+                    if not values[9]:
+                        con.execute("UPDATE tasks SET sort=NULL WHERE id=?", (edit_id,))
             else:
                 con.execute("""INSERT INTO tasks(title,detail,category,frequency,weekday,monthday,due_time,
                     reminder_interval,reminder_until,enabled,end_date,holiday_alert,interval_days,start_date,
                     repeat_until_done,created_at)
                     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", values + (datetime.now().isoformat(timespec="seconds"),))
+        if edit_id:
+            self.compact_day_order(target_date=date.today())
         save_last_reminder_times(time_text, until_text)
         self.clear_task_form()
         self.refresh_all()
@@ -11416,11 +11523,15 @@ class SmartWorkManager(QMainWindow):
                                      status="미완료", completed_at=None):
         try:
             lid = current_layer_id()   # layer_context 안에서 불렸다면 그 레이어, 아니면 화면의 레이어
-            for existing in self.persistent_notifications:
-                if getattr(existing, "task_key", None) == (task_kind, task_id) \
-                        and getattr(existing, "layer_id", ACTIVE_LAYER_ID) == lid and (
-                        existing.isVisible() or getattr(existing, "collapsed", False)
-                        or getattr(existing, "layer_hidden", False)):
+            for existing in list(self.persistent_notifications):
+                try:
+                    same_task = (
+                        getattr(existing, "task_key", None) == (task_kind, task_id)
+                        and getattr(existing, "layer_id", ACTIVE_LAYER_ID) == lid
+                    )
+                except RuntimeError:
+                    continue
+                if same_task:
                     previous_status = existing.current_status
                     existing.set_status(status, completed_at)
                     if previous_status != status:
@@ -11430,6 +11541,11 @@ class SmartWorkManager(QMainWindow):
                             update_active_notification_pos(task_kind, task_id, None, None)
                         self._refresh_notification_order_numbers()
                         self.reposition_notifications()
+                    if lid == ACTIVE_LAYER_ID and not existing.isVisible() \
+                            and not getattr(existing, "collapsed", False) \
+                            and not self.toast_collapsed and not self._toast_animating:
+                        existing.layer_hidden = False
+                        existing.show()
                     self.update_hub()
                     if lid == ACTIVE_LAYER_ID and getattr(existing, "collapsed", False):
                         self._toast_pending_expand = True
@@ -11489,6 +11605,17 @@ class SmartWorkManager(QMainWindow):
                 continue
             for r in rows:
                 try:
+                    already_open = False
+                    for existing in list(self.persistent_notifications):
+                        try:
+                            if getattr(existing, "task_key", None) == (r["task_kind"], r["task_id"]) \
+                                    and getattr(existing, "layer_id", ACTIVE_LAYER_ID) == lid:
+                                already_open = True
+                                break
+                        except RuntimeError:
+                            continue
+                    if already_open:
+                        continue
                     with layer_context(lid):
                         state = fetch_task_status(r["task_kind"], r["task_id"])
                         if state is None:  # 삭제된 업무의 알림은 복원하지 않습니다
@@ -11948,6 +12075,48 @@ class SmartWorkManager(QMainWindow):
             cursor = cursor - step if up else cursor + step
         return out
 
+    def _today_order_rows(self, layer_id=None):
+        """지정 레이어의 오늘 업무 목록을 '오늘의 업무'와 동일한 기준으로 조회합니다."""
+        lid = layer_id or current_layer_id()
+        today = date.today()
+        rows = []
+        try:
+            with layer_context(lid), db_session() as con:
+                recurring = con.execute("""
+                    SELECT o.id AS occurrence_id, o.status, o.due_date, o.completed_at, t.*
+                    FROM occurrences o JOIN tasks t ON t.id=o.task_id
+                    WHERE o.due_date BETWEEN ? AND ? AND (t.enabled=1 OR o.status='완료')
+                      AND (COALESCE(t.end_date,'')='' OR o.due_date<=t.end_date)
+                    ORDER BY t.due_time, t.title
+                """, (today.isoformat(), (today + timedelta(days=35)).isoformat())).fetchall()
+                daily = con.execute(
+                    "SELECT * FROM daily_tasks WHERE due_date<=? AND COALESCE(NULLIF(end_date,''),due_date)>=? "
+                    "ORDER BY due_time, title", (today.isoformat(), today.isoformat())).fetchall()
+            for r in recurring:
+                due_day = date.fromisoformat(r["due_date"])
+                if alert_date_for(due_day, bool(r["holiday_alert"])) == today:
+                    rows.append({
+                        "time": r["due_time"], "title": r["title"], "category": r["category"],
+                        "status": r["status"], "key": f"occ:{r['occurrence_id']}",
+                        "occurrence_id": int(r["occurrence_id"]),
+                        "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
+                        "kind": "occurrence", "rid": int(r["id"]), "enabled": bool(r["enabled"]),
+                    })
+            for r in daily:
+                rows.append({
+                    "time": r["due_time"], "title": r["title"], "category": r["category"],
+                    "status": r["status"], "key": f"daily:{r['id']}",
+                    "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
+                    "kind": "daily", "rid": int(r["id"]), "enabled": True,
+                })
+        except Exception as exc:
+            log_error(f"오늘 업무 순번 조회 오류({lid}): {type(exc).__name__}: {exc}")
+        return rows
+
+    def _today_order_map(self, layer_id=None):
+        """지정 레이어의 오늘 미완료 업무 1..N 순번 맵을 반환합니다."""
+        return build_today_order_map(self._today_order_rows(layer_id))
+
     def _toast_sort_number(self, toast):
         """알림이 가리키는 업무(반복 업무 task / 당일 업무)에 저장된 순서 번호(sort)."""
         try:
@@ -11964,22 +12133,25 @@ class SmartWorkManager(QMainWindow):
         except Exception:
             return None
 
-    def _order_notifications_top_to_bottom(self, toasts):
-        """알림창의 화면 위→아래 표시 순서를 정합니다 (높은 우선순위 1이 맨 위, 완료는 맨 아래)."""
+    def _order_notifications_top_to_bottom(self, toasts, rank_map=None):
+        """알림창의 화면 위→아래 표시 순서를 정합니다 (오늘의 업무 우선순위 1이 맨 위, 완료는 맨 아래)."""
         if not toasts:
             return []
-        layer_key = str(getattr(toasts[0], "layer_id", ACTIVE_LAYER_ID))
+        layer_id = getattr(toasts[0], "layer_id", ACTIVE_LAYER_ID)
+        layer_key = str(layer_id)
         saved = self.notification_orders.get(layer_key)
+        if rank_map is None:
+            rank_map = self._today_order_map(layer_id)
         return order_notifications_top_to_bottom(
             toasts,
-            sort_lookup=self._toast_sort_number,
+            sort_lookup=lambda t: rank_map.get(getattr(t, "task_key", None)),
             key_lookup=self._notification_order_key,
             is_done_lookup=lambda t: t.current_status == PersistentNotification.STATUS_DONE,
             saved_keys=saved,
         )
 
     def _refresh_notification_order_numbers(self):
-        """보이는 레이어의 알림창마다 우선순위 번호 배지를 맞춥니다(완료 알림은 배지 숨김).
+        """보이는 레이어의 알림창마다 '오늘의 업무'와 일치하는 우선순위 번호 배지를 맞춥니다(완료 알림은 배지 숨김).
 
         반환: 하나라도 배지 번호가 바뀌었으면 True.
         """
@@ -11987,16 +12159,15 @@ class SmartWorkManager(QMainWindow):
         try:
             layer_toasts = [t for t in reversed(self.persistent_notifications)
                             if getattr(t, "layer_id", ACTIVE_LAYER_ID) == ACTIVE_LAYER_ID]
-            top_to_bottom = self._order_notifications_top_to_bottom(layer_toasts)
-            inc_idx = 0
-            for toast in top_to_bottom:
+            rank_map = self._today_order_map(ACTIVE_LAYER_ID)
+            top_to_bottom = self._order_notifications_top_to_bottom(layer_toasts, rank_map=rank_map)
+            numbers = compute_notification_order_numbers(
+                top_to_bottom,
+                rank_lookup=lambda t: rank_map.get(getattr(t, "task_key", None)),
+                is_done_lookup=lambda t: t.current_status == PersistentNotification.STATUS_DONE,
+            )
+            for toast, target_num in zip(top_to_bottom, numbers):
                 try:
-                    if toast.current_status == PersistentNotification.STATUS_DONE:
-                        target_num = None
-                    else:
-                        inc_idx += 1
-                        num = self._toast_sort_number(toast)
-                        target_num = num if num is not None else inc_idx
                     if toast.order_number != target_num:
                         changed = True
                     toast.set_order_number(target_num)
@@ -12008,29 +12179,41 @@ class SmartWorkManager(QMainWindow):
 
     def _apply_notification_order_to_tasks(self, ordered_top, layer_id):
         """드래그로 바뀐 위→아래 알림 순서를 미완료 업무의 순서 번호(sort)에 반영합니다."""
-        numbered = []
-        for toast in ordered_top:
-            if toast.current_status == PersistentNotification.STATUS_DONE:
-                continue
-            num = self._toast_sort_number(toast)
-            if num is not None:
-                numbered.append((toast, num))
-        if len(numbered) < 2:
+        inc_toasts = [t for t in ordered_top if t.current_status != PersistentNotification.STATUS_DONE]
+        if len(inc_toasts) < 2:
             return False
-        values = sorted(num for _, num in numbered)
+        today_rows = self._today_order_rows(layer_id)
+        ordered_pending = [r for r in ordered_dashboard_items(today_rows, "order") if r.get("status") != "완료"]
+        by_toast_key = {}
+        for idx, row in enumerate(ordered_pending):
+            tkey = ("daily", int(row["rid"])) if row["kind"] == "daily" else ("occurrence", int(row["occurrence_id"]))
+            by_toast_key[tkey] = (idx, row)
+        matched_rows = []
+        matched_indices = []
+        seen_keys = set()
+        for toast in inc_toasts:
+            tkey = getattr(toast, "task_key", None)
+            if tkey in by_toast_key and tkey not in seen_keys:
+                idx, row = by_toast_key[tkey]
+                matched_indices.append(idx)
+                matched_rows.append(row)
+                seen_keys.add(tkey)
+        if len(matched_rows) < 2:
+            return False
+        # 드래그한 알림들이 차지하던 슬롯만 새 순서로 재배치하고, 아직 알림이 뜨지 않은 업무(예: 09:00)는 제자리를 유지합니다.
+        new_pending = list(ordered_pending)
+        for slot_idx, row in zip(sorted(matched_indices), matched_rows):
+            new_pending[slot_idx] = row
         changed = False
         try:
             with layer_context(layer_id), db_session() as con:
-                for (toast, old), new in zip(numbered, values):
-                    if old == new:
+                for new_num, row in enumerate(new_pending, start=1):
+                    table = "daily_tasks" if row["kind"] == "daily" else "tasks"
+                    rid = int(row["rid"])
+                    cur = con.execute(f"SELECT sort FROM {table} WHERE id=?", (rid,)).fetchone()
+                    if cur is None or sort_number(cur["sort"]) == new_num:
                         continue
-                    kind, tid = toast.task_key
-                    if kind == "daily":
-                        con.execute("UPDATE daily_tasks SET sort=?, dirty=1 WHERE id=?", (new, tid))
-                    else:
-                        row = con.execute("SELECT task_id FROM occurrences WHERE id=?", (tid,)).fetchone()
-                        if row is not None:
-                            con.execute("UPDATE tasks SET sort=?, dirty=1 WHERE id=?", (new, row["task_id"]))
+                    con.execute(f"UPDATE {table} SET sort=?, dirty=1 WHERE id=?", (new_num, rid))
                     changed = True
         except Exception as exc:
             log_error(f"알림 순서를 업무 순서에 반영 오류: {type(exc).__name__}: {exc}")
@@ -12162,22 +12345,34 @@ class SmartWorkManager(QMainWindow):
             except Exception as exc:
                 log_error(f"알림 버튼 위치 저장 오류: {type(exc).__name__}: {exc}")
 
-    def update_hub(self):
-        """알림이 하나라도 있을 때만 버튼을 보여 주고, 개수/긴급 표시를 갱신합니다."""
-        self._refresh_notification_order_numbers()
-        alive = []
+    def _hub_counts(self):
+        """현재 레이어 알림창의 (미완료 개수, 전체 열린 개수, 긴급 여부)를 반환합니다."""
+        pending = 0
+        total = 0
+        urgent = False
         for toast in self._layer_toasts():
             try:
-                alive.append(bool(toast._urgent))
+                done = (toast.current_status == PersistentNotification.STATUS_DONE)
+                total += 1
+                if not done:
+                    pending += 1
+                    if bool(toast._urgent):
+                        urgent = True
             except RuntimeError:
                 continue
+        return pending, total, urgent
+
+    def update_hub(self):
+        """알림이 하나라도 있을 때만 버튼을 보여 주고, 미완료 개수/긴급 표시를 갱신합니다."""
+        self._refresh_notification_order_numbers()
+        pending, total, urgent = self._hub_counts()
         hub = self.toast_hub
-        if not alive:
+        if total == 0:
             self.toast_collapsed = False
-            hub.set_state(0, False, False)
+            hub.set_state(0, False, False, total_count=0)
             hub.hide()
             return
-        hub.set_state(len(alive), None if self._toast_animating else self.toast_collapsed, any(alive))
+        hub.set_state(pending, None if self._toast_animating else self.toast_collapsed, urgent, total_count=total)
         if not hub.isVisible():
             hub.show()
 
@@ -12235,8 +12430,8 @@ class SmartWorkManager(QMainWindow):
             toast._home_pos = QPoint(toast.pos())
             end = QPoint(hub_center.x() - toast.width() // 2, hub_center.y() - toast.height() // 2)
             self._fly(toast, end, 0.0, i * step, duration, curve)
-        self.toast_hub.set_state(len(self._layer_toasts()), True,
-                                 any(getattr(t, "_urgent", False) for t in toasts))
+        pending, total, urgent = self._hub_counts()
+        self.toast_hub.set_state(pending, True, urgent, total_count=total)
         QTimer.singleShot((len(toasts) - 1) * step + duration + 50, lambda: self._finish_collapse(toasts))
 
     def _finish_collapse(self, toasts):
@@ -12276,8 +12471,8 @@ class SmartWorkManager(QMainWindow):
         for i, toast in enumerate(toasts):
             start = QPoint(hub_center.x() - toast.width() // 2, hub_center.y() - toast.height() // 2)
             self._fly(toast, ends[id(toast)], 1.0, i * step, duration, curve, start=start)
-        self.toast_hub.set_state(len(self._layer_toasts()), False,
-                                 any(getattr(t, "_urgent", False) for t in toasts))
+        pending, total, urgent = self._hub_counts()
+        self.toast_hub.set_state(pending, False, urgent, total_count=total)
         QTimer.singleShot((len(toasts) - 1) * step + duration + 60, lambda: self._finish_expand(toasts))
 
     def _finish_expand(self, toasts):
