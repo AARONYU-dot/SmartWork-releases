@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.9"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.10"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -994,7 +994,7 @@ def complete_occurrence_permanently(occurrence_id):
         task_id = row["task_id"]
         con.execute("UPDATE occurrences SET status='완료', completed_at=? WHERE id=?",
                     (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), occurrence_id))
-        con.execute("UPDATE tasks SET enabled=0 WHERE id=?", (task_id,))
+        con.execute("UPDATE tasks SET enabled=0, sort=NULL WHERE id=?", (task_id,))
         con.execute("DELETE FROM occurrences WHERE task_id=? AND status!='완료' AND id!=?",
                     (task_id, occurrence_id))
     return True
@@ -3042,8 +3042,8 @@ def _order_legacy_key(item):
 def ordered_dashboard_items(rows, mode="order"):
     """오늘의 업무 목록(row dict)을 정렬 방식에 맞게 정렬한 새 목록을 돌려줍니다.
 
-    - order(기본): 사용자가 매긴 순서 번호(sort) 오름차순. 번호가 없는 항목은 기존 기준
-      (미완료 먼저·알림 시간순·제목순)으로 뒤에 붙습니다.
+    - order(기본): 미완료 업무를 먼저(높은 우선순위 sort=1 이 맨 위, 번호 없는 미완료 업무는
+      기존 기준 순서로 뒤), 완료 업무는 맨 아래로 정렬합니다.
     - time: 기존 기준, title/category: 미완료 먼저 + 제목/분류순.
     """
     rows = list(rows)
@@ -3054,11 +3054,115 @@ def ordered_dashboard_items(rows, mode="order"):
     if mode == "category":
         return sorted(rows, key=lambda r: (r.get("status") == "완료", str(r.get("category") or ""),
                                             _order_item_time(r), str(r.get("title") or "")))
-    numbered = [r for r in rows if sort_number(r.get("sort")) is not None]
-    rest = [r for r in rows if sort_number(r.get("sort")) is None]
-    numbered.sort(key=lambda r: (sort_number(r.get("sort")), _order_legacy_key(r)))
-    rest.sort(key=_order_legacy_key)
-    return numbered + rest
+    incomplete = [r for r in rows if r.get("status") != "완료"]
+    completed = [r for r in rows if r.get("status") == "완료"]
+    inc_numbered = [r for r in incomplete if sort_number(r.get("sort")) is not None]
+    inc_rest = [r for r in incomplete if sort_number(r.get("sort")) is None]
+    inc_numbered.sort(key=lambda r: (sort_number(r.get("sort")), _order_legacy_key(r)))
+    inc_rest.sort(key=_order_legacy_key)
+    completed.sort(key=lambda r: (
+        sort_number(r.get("sort")) is None,
+        sort_number(r.get("sort")) or 0,
+        _order_legacy_key(r),
+    ))
+    return inc_numbered + inc_rest + completed
+
+
+def compute_compacted_sort_updates(rows, uncompleted_ident=None):
+    """중간 우선순위 업무가 완료·비활성·삭제되었을 때 남은 미완료 업무의 순위를 1..K로 당깁니다.
+
+    - 미완료 + sort 가 있는 업무: 기존 sort 오름차순으로 1..K 재부여
+    - 방금 미완료로 되돌린 당일 업무(sort=None)가 있고 기존 번호 업무가 있으면 K+1 부여
+    - 완료된 당일 업무 / 비활성(영구 완료) 반복 업무: sort=None 으로 해제
+    - 오늘 회차만 완료된 활성 반복 업무(sort 있음): K+1.. 로 밀어 두어 오늘 미완료 순위와 겹치지 않게 유지
+    반환: 실제로 sort 값이 바뀌는 [(kind, rid, new_sort), ...] 목록 (멱등).
+    """
+    by_ident = {}
+    for r in rows:
+        kind = "daily" if r.get("kind") == "daily" else "occurrence"
+        rid = int(r["rid"])
+        ident = (kind, rid)
+        prev = by_ident.get(ident)
+        if prev is None or (prev.get("status") == "완료" and r.get("status") != "완료"):
+            by_ident[ident] = {
+                "kind": kind,
+                "rid": rid,
+                "status": r.get("status") or "미완료",
+                "enabled": True if kind == "daily" else bool(r.get("enabled", True)),
+                "sort": sort_number(r.get("sort")),
+                "time": _order_item_time(r),
+                "title": str(r.get("title") or ""),
+                "completed_at": str(r.get("completed_at") or ""),
+            }
+
+    disabled_repeat = []
+    completed_daily = []
+    completed_repeat = []
+    incomplete = []
+    for item in by_ident.values():
+        if item["kind"] != "daily" and not item["enabled"]:
+            disabled_repeat.append(item)
+        elif item["status"] == "완료":
+            if item["kind"] == "daily":
+                completed_daily.append(item)
+            else:
+                completed_repeat.append(item)
+        else:
+            incomplete.append(item)
+
+    inc_numbered = [it for it in incomplete if it["sort"] is not None]
+    inc_numbered.sort(key=lambda it: (it["sort"], it["time"], it["title"], it["rid"]))
+    if uncompleted_ident is not None and inc_numbered:
+        ukind = "daily" if uncompleted_ident[0] == "daily" else "occurrence"
+        uid = int(uncompleted_ident[1])
+        target = by_ident.get((ukind, uid))
+        if target is not None and target in incomplete and target["sort"] is None:
+            inc_numbered.append(target)
+
+    updates = []
+    for idx, it in enumerate(inc_numbered, start=1):
+        if it["sort"] != idx:
+            updates.append((it["kind"], it["rid"], idx))
+
+    next_num = len(inc_numbered) + 1
+    comp_rep_numbered = [it for it in completed_repeat if it["sort"] is not None]
+    comp_rep_numbered.sort(key=lambda it: (it["completed_at"], it["sort"], it["time"], it["title"], it["rid"]))
+    for it in comp_rep_numbered:
+        if it["sort"] != next_num:
+            updates.append((it["kind"], it["rid"], next_num))
+        next_num += 1
+
+    for it in completed_daily + disabled_repeat:
+        if it["sort"] is not None:
+            updates.append((it["kind"], it["rid"], None))
+    return updates
+
+
+def order_notifications_top_to_bottom(toasts, sort_lookup, key_lookup, is_done_lookup, saved_keys=None):
+    """알림창의 화면 위→아래 표시 순서를 정합니다.
+
+    1) 미완료 알림을 완료 알림보다 항상 위에 놓습니다.
+    2) 미완료 중 우선순위 번호(sort)가 있는 알림은 번호 오름차순(1이 맨 위)으로 놓습니다.
+    3) 번호 없는 미완료 알림과 완료 알림은 저장된 사용자 순서(saved_keys)가 있으면 유지합니다.
+    """
+    if not toasts:
+        return []
+    incomplete = [t for t in toasts if not is_done_lookup(t)]
+    done = [t for t in toasts if is_done_lookup(t)]
+
+    sort_of = {id(t): sort_number(sort_lookup(t)) for t in incomplete}
+    numbered = [t for t in incomplete if sort_of[id(t)] is not None]
+    unnumbered = [t for t in incomplete if sort_of[id(t)] is None]
+    numbered.sort(key=lambda t: sort_of[id(t)])
+
+    if isinstance(saved_keys, list) and saved_keys:
+        rank = {str(key): index for index, key in enumerate(saved_keys)}
+        for group in (unnumbered, done):
+            existing = [t for t in group if str(key_lookup(t)) in rank]
+            new_items = [t for t in group if str(key_lookup(t)) not in rank]
+            existing.sort(key=lambda t: rank[str(key_lookup(t))])
+            group[:] = existing + new_items
+    return numbered + unnumbered + done
 
 
 def make_order_badge(number, small=False):
@@ -9711,8 +9815,8 @@ class SmartWorkManager(QMainWindow):
         with db_session() as con:
             rows = con.execute("""SELECT * FROM daily_tasks
                 WHERE due_date<=? AND COALESCE(NULLIF(end_date,''),due_date)>=?
-                ORDER BY CASE WHEN sort IS NULL THEN 1 ELSE 0 END, sort,
-                         CASE WHEN status='미완료' THEN 0 ELSE 1 END, due_time, id""",
+                ORDER BY CASE WHEN status='미완료' THEN 0 ELSE 1 END,
+                         CASE WHEN sort IS NULL THEN 1 ELSE 0 END, sort, due_time, id""",
                 (view_day.isoformat(), view_day.isoformat())).fetchall()
         done_count = sum(1 for r in rows if r["status"] == "완료")
         day_text = f"{view_day.month}월 {view_day.day}일 ({WEEKDAYS[view_day.weekday()][0]})"
@@ -9760,7 +9864,7 @@ class SmartWorkManager(QMainWindow):
                               ("삭제", lambda t=tid: self.delete_daily_task(t))],
                 tooltip="더블클릭하면 수정 창이 열립니다",
                 on_drag_out=self.add_task_notification_from_drag,
-                ordinal=sort_number(r["sort"]))
+                ordinal=(sort_number(r["sort"]) if r["status"] != "완료" else None))
             cards.append((tid, card))
         self.daily_cards.set_cards(cards, "등록된 당일 업무가 없습니다.")
 
@@ -9856,6 +9960,8 @@ class SmartWorkManager(QMainWindow):
             else:
                 con.execute("UPDATE daily_tasks SET status='미완료',completed_at=NULL,last_reminded_at=NULL WHERE id=?",
                             (task_id,))
+        self.compact_day_order(target_date=self.daily_view_date,
+                               uncompleted_ident=(None if done else ("daily", int(task_id))))
         QTimer.singleShot(0, self.refresh_all)
 
     def delete_daily_task(self, task_id):
@@ -9863,6 +9969,7 @@ class SmartWorkManager(QMainWindow):
             return
         with db_session() as con:
             con.execute("DELETE FROM daily_tasks WHERE id=?", (task_id,))
+        self.compact_day_order(target_date=self.daily_view_date)
         self.clear_daily_form()
         self.refresh_all()
 
@@ -10328,6 +10435,7 @@ class SmartWorkManager(QMainWindow):
                     "completed_at": r["completed_at"], "note": note,
                     "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
                     "kind": "occurrence", "rid": r["id"], "frequency": frequency,
+                    "enabled": bool(r["enabled"]),
                 })
         for r in daily:
             span = daily_span(r)
@@ -10341,10 +10449,90 @@ class SmartWorkManager(QMainWindow):
                 "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
                 "kind": "daily", "rid": r["id"], "frequency": "",
             })
-        # 기본은 사용자가 매긴 순서 번호순(번호 없는 항목은 미완료 먼저·시간순·제목순으로 뒤에).
+        # 오늘 날짜의 미완료 우선순위에 빈틈이 있으면(이미 완료된 중간 업무 등) 1..K로 자동 정렬합니다.
+        if today == date.today() and self.compact_day_order(target_date=today, rows_override=rows):
+            with db_session() as con:
+                sort_daily = {int(r["id"]): sort_number(r["sort"]) for r in con.execute(
+                    "SELECT id, sort FROM daily_tasks WHERE due_date<=? AND COALESCE(NULLIF(end_date,''),due_date)>=?",
+                    (today.isoformat(), today.isoformat())).fetchall()}
+                sort_tasks = {int(r["id"]): sort_number(r["sort"]) for r in con.execute(
+                    "SELECT id, sort FROM tasks").fetchall()}
+            for row in rows:
+                row["sort"] = sort_daily.get(int(row["rid"])) if row["kind"] == "daily" else sort_tasks.get(int(row["rid"]))
+        # 기본은 미완료 먼저 + 사용자가 매긴 순서 번호순(번호 없는 항목은 시간순·제목순으로 뒤에, 완료는 맨 아래).
         rows = ordered_dashboard_items(rows, getattr(self, "dash_sort_mode", "order"))
         self._dash_rows = rows
         self._render_dashboard()
+
+    def _query_day_rows_for_compaction(self, target_date, layer_id=None):
+        """지정 날짜의 반복·당일 업무 목록을 우선순위 재계산용 dict 목록으로 조회합니다."""
+        day = target_date or date.today()
+        lid = layer_id or current_layer_id()
+        rows = []
+        with layer_context(lid), db_session() as con:
+            recurring = con.execute("""
+                SELECT o.id AS occurrence_id, o.status, o.due_date, o.completed_at, t.*
+                FROM occurrences o JOIN tasks t ON t.id=o.task_id
+                WHERE o.due_date BETWEEN ? AND ? AND (t.enabled=1 OR o.status='완료')
+                  AND (COALESCE(t.end_date,'')='' OR o.due_date<=t.end_date)
+                ORDER BY t.due_time, t.title
+            """, (day.isoformat(), (day + timedelta(days=35)).isoformat())).fetchall()
+            disabled_numbered = con.execute(
+                "SELECT id, title, due_time, sort FROM tasks WHERE enabled=0 AND sort IS NOT NULL"
+            ).fetchall()
+            daily = con.execute(
+                "SELECT * FROM daily_tasks WHERE due_date<=? AND COALESCE(NULLIF(end_date,''),due_date)>=? "
+                "ORDER BY due_time, title", (day.isoformat(), day.isoformat())).fetchall()
+        for r in recurring:
+            due_day = date.fromisoformat(r["due_date"])
+            if alert_date_for(due_day, bool(r["holiday_alert"])) == day:
+                rows.append({
+                    "kind": "occurrence", "rid": int(r["id"]),
+                    "status": r["status"], "enabled": bool(r["enabled"]),
+                    "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
+                    "time": r["due_time"], "title": r["title"],
+                    "completed_at": r["completed_at"],
+                })
+        for r in disabled_numbered:
+            rows.append({
+                "kind": "occurrence", "rid": int(r["id"]),
+                "status": "완료", "enabled": False,
+                "sort": sort_number(r["sort"]),
+                "time": r["due_time"], "title": r["title"], "completed_at": "",
+            })
+        for r in daily:
+            rows.append({
+                "kind": "daily", "rid": int(r["id"]),
+                "status": r["status"], "enabled": True,
+                "sort": sort_number(r["sort"]) if "sort" in r.keys() else None,
+                "time": r["due_time"], "title": r["title"],
+                "completed_at": r["completed_at"],
+            })
+        return rows
+
+    def compact_day_order(self, target_date=None, layer_id=None, uncompleted_ident=None, rows_override=None):
+        """완료·비활성·삭제로 중간 우선순위가 빠졌을 때 남은 미완료 업무 순위를 1..K로 당겨 DB에 반영합니다."""
+        lid = layer_id or current_layer_id()
+        try:
+            rows = rows_override if rows_override is not None else self._query_day_rows_for_compaction(target_date, lid)
+            updates = compute_compacted_sort_updates(rows, uncompleted_ident=uncompleted_ident)
+            if not updates:
+                return 0
+            changed = 0
+            with layer_context(lid), db_session() as con:
+                for kind, rid, new_sort in updates:
+                    table = "daily_tasks" if kind == "daily" else "tasks"
+                    cur = con.execute(f"SELECT sort FROM {table} WHERE id=?", (rid,)).fetchone()
+                    if cur is None or sort_number(cur["sort"]) == new_sort:
+                        continue
+                    con.execute(f"UPDATE {table} SET sort=?, dirty=1 WHERE id=?", (new_sort, rid))
+                    changed += 1
+            if changed:
+                log_error("우선순위 자동 재정렬: " + ", ".join(f"{k}:{r}={n}" for k, r, n in updates))
+            return changed
+        except Exception as exc:
+            log_error(f"우선순위 자동 재정렬 오류: {type(exc).__name__}: {exc}")
+            return 0
 
     def set_dash_sort_mode(self, mode):
         """오늘의 업무 정렬 방식을 바꾸고 ui_settings 에 저장합니다."""
@@ -10378,29 +10566,49 @@ class SmartWorkManager(QMainWindow):
         self.apply_dashboard_order(rows)
 
     def move_dashboard_item(self, key, delta):
-        """▲▼ 버튼·Alt+↑/↓: 오늘의 업무에서 한 항목을 위/아래로 한 칸 옮깁니다."""
+        """▲▼ 버튼·Alt+↑/↓: 오늘의 업무에서 미완료 항목을 위/아래로 한 칸 옮깁니다."""
         if getattr(self, "dash_sort_mode", "order") != "order":
             self.set_dash_sort_mode("order")
         rows = list(getattr(self, "_dash_rows", []))
-        idx = next((i for i, r in enumerate(rows) if r["key"] == key), -1)
+        incomplete = [r for r in rows if r.get("status") != "완료"]
+        completed = [r for r in rows if r.get("status") == "완료"]
+        idx = next((i for i, r in enumerate(incomplete) if r["key"] == key), -1)
         target = idx + delta
-        if idx < 0 or target < 0 or target >= len(rows):
+        if idx < 0 or target < 0 or target >= len(incomplete):
             return
-        item = rows.pop(idx)
-        rows.insert(target, item)
-        self.apply_dashboard_order(rows)
+        item = incomplete.pop(idx)
+        incomplete.insert(target, item)
+        self.apply_dashboard_order(incomplete + completed)
 
     def apply_dashboard_order(self, ordered_rows):
-        """ordered_rows 순서대로 1..N 번호를 매겨 tasks/daily_tasks.sort 에 저장합니다(바뀐 레코드만)."""
-        seen, plan = set(), []
-        n = 0
+        """ordered_rows 순서대로 미완료는 1..K, 완료 반복은 K+1.., 완료 당일은 None으로 저장합니다."""
+        seen = set()
+        incomplete_rows = []
+        completed_repeat = []
+        completed_daily = []
         for row in ordered_rows:
-            ident = (row["kind"], row["rid"])
+            ident = (row["kind"], int(row["rid"]))
             if ident in seen:
                 continue
             seen.add(ident)
+            if row.get("status") == "완료":
+                if row["kind"] == "daily":
+                    completed_daily.append(row)
+                else:
+                    completed_repeat.append(row)
+            else:
+                incomplete_rows.append(row)
+        plan = []
+        n = 0
+        for row in incomplete_rows:
             n += 1
             plan.append((row["kind"], int(row["rid"]), n))
+        for row in completed_repeat:
+            if sort_number(row.get("sort")) is not None:
+                n += 1
+                plan.append((row["kind"], int(row["rid"]), n))
+        for row in completed_daily:
+            plan.append((row["kind"], int(row["rid"]), None))
         changed = 0
         try:
             with db_session() as con:
@@ -10418,6 +10626,7 @@ class SmartWorkManager(QMainWindow):
             self.refresh_dashboard()
             self.refresh_daily_tasks()
             self.refresh_tasks()
+            self.refresh_notification_states()
             log_error("업무 순서 저장: " + ", ".join(f"{k}:{r}={nn}" for k, r, nn in plan))
         return changed
 
@@ -10536,7 +10745,7 @@ class SmartWorkManager(QMainWindow):
                 numbered_n = sum(1 for r in rows if sort_number(r.get("sort")) is not None)
                 self.dash_sort_hint.setText(f"저장된 순서 번호 {numbered_n}건")
 
-        ord_map = {row["key"]: idx + 1 for idx, row in enumerate(rows)}
+        ord_map = {row["key"]: idx + 1 for idx, row in enumerate(pending_rows)}
         self._dash_task_rows = {}   # 업무 key -> (카드 위젯, 그 카드가 들어 있는 스크롤 영역)
         self._dash_picked = None
         self._dash_order_rows = []
@@ -10550,7 +10759,9 @@ class SmartWorkManager(QMainWindow):
         self._clear_layout(g["layout"])
         for row in group_rows:
             key = row["key"]
-            display_ord = ord_map.get(key) if mode == "order" else sort_number(row.get("sort"))
+            is_done = row["status"] == "완료"
+            display_ord = None if is_done else (ord_map.get(key) if mode == "order" else sort_number(row.get("sort")))
+            row_can_drag = can_drag and not is_done
             task_row = TaskRow(
                 key, row["display_title"], row["time"], row["category"], row["detail"],
                 row["status"], row["completed_at"],
@@ -10560,13 +10771,14 @@ class SmartWorkManager(QMainWindow):
                 tag="반복" if str(key).startswith("occ:") else "", note=row["note"],
                 on_drag_out=self.add_task_notification_from_drag,
                 ordinal=display_ord,
-                on_reorder_start=self._dash_reorder_start if can_drag else None,
+                on_reorder_start=self._dash_reorder_start if row_can_drag else None,
                 on_reorder_move=self._dash_reorder_move, on_reorder_end=self._dash_reorder_end,
-                on_move_step=(lambda k, d: self.move_dashboard_item(k, d)) if mode == "order" else None,
-                reorder_enabled=can_drag)
+                on_move_step=(lambda k, d: self.move_dashboard_item(k, d)) if (mode == "order" and not is_done) else None,
+                reorder_enabled=row_can_drag)
             g["layout"].addWidget(task_row)
             self._dash_task_rows[key] = (task_row, g["scroll"])
-            self._dash_order_rows.append(task_row)
+            if not is_done:
+                self._dash_order_rows.append(task_row)
         if not group_rows:
             empty = QLabel(f"{day_word} 업무가 없습니다." if flt == "all" else "해당하는 업무가 없습니다.")
             empty.setAlignment(Qt.AlignCenter)
@@ -10679,18 +10891,27 @@ class SmartWorkManager(QMainWindow):
                 occ_state=occ_state,
                 holiday_state=(holiday_on, lambda new_on, t=tid: self.set_task_holiday_alert(t, new_on)),
                 compact=getattr(self, "_tasks_card_compact", False),
-                ordinal=sort_number(r["sort"]))
+                ordinal=(sort_number(r["sort"]) if enabled and not (occ is not None and occ["status"] == "완료") else None))
             cards.append((tid, card))
         self.task_count_label.setText(f"{len(rows)}건")
         self.task_cards.set_cards(cards, "등록된 반복 업무가 없습니다.")
 
     def set_task_enabled(self, task_id, enabled):
         with db_session() as con:
-            con.execute("UPDATE tasks SET enabled=? WHERE id=?", (int(enabled), task_id))
+            if enabled:
+                con.execute("UPDATE tasks SET enabled=1 WHERE id=?", (task_id,))
+            else:
+                con.execute("UPDATE tasks SET enabled=0, sort=NULL WHERE id=?", (task_id,))
+        if not enabled:
+            self.compact_day_order(target_date=date.today())
         QTimer.singleShot(0, self.refresh_all)
 
     def set_occurrence_status(self, occurrence_id, done):
+        task_id = None
         with db_session() as con:
+            row = con.execute("SELECT task_id FROM occurrences WHERE id=?", (occurrence_id,)).fetchone()
+            if row is not None:
+                task_id = int(row["task_id"])
             if done:
                 con.execute("UPDATE occurrences SET status='완료', completed_at=? WHERE id=?",
                             (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), occurrence_id))
@@ -10698,6 +10919,8 @@ class SmartWorkManager(QMainWindow):
                 con.execute("UPDATE occurrences SET status='미완료', completed_at=NULL, last_reminded_at=NULL, "
                             "notify_done=0, notify_done_at=NULL WHERE id=?",
                             (occurrence_id,))
+        self.compact_day_order(target_date=date.today(),
+                               uncompleted_ident=(None if done or task_id is None else ("occurrence", task_id)))
         self.refresh_after_status_change()
 
     def _append_row(self, table, values, row_id):
@@ -10850,6 +11073,7 @@ class SmartWorkManager(QMainWindow):
             return
         with db_session() as con:
             con.execute("DELETE FROM tasks WHERE id=?", (task_id,))
+        self.compact_day_order(target_date=date.today())
         self.refresh_all()
 
     def selected_occurrence_id(self, table):
@@ -10858,14 +11082,23 @@ class SmartWorkManager(QMainWindow):
     def set_status_from_card(self, key, done):
         kind, raw_id = str(key).split(":", 1)
         table = "daily_tasks" if kind == "daily" else "occurrences"
+        rid = int(raw_id)
+        uncompleted_ident = None
         with db_session() as con:
             if done:
                 con.execute(f"UPDATE {table} SET status='완료', completed_at=? WHERE id=?",
-                            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), int(raw_id)))
+                            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), rid))
             else:
                 reset_notify = ", notify_done=0, notify_done_at=NULL" if table == "occurrences" else ""
                 con.execute(f"UPDATE {table} SET status='미완료', completed_at=NULL, last_reminded_at=NULL{reset_notify} WHERE id=?",
-                            (int(raw_id),))
+                            (rid,))
+                if kind == "daily":
+                    uncompleted_ident = ("daily", rid)
+                else:
+                    row = con.execute("SELECT task_id FROM occurrences WHERE id=?", (rid,)).fetchone()
+                    if row is not None:
+                        uncompleted_ident = ("occurrence", int(row["task_id"]))
+        self.compact_day_order(target_date=self.dash_date, uncompleted_ident=uncompleted_ident)
         self.refresh_after_status_change()
 
     def open_task_settings(self, key):
@@ -11168,6 +11401,7 @@ class SmartWorkManager(QMainWindow):
         area = QApplication.primaryScreen().availableGeometry() if QApplication.primaryScreen() else None
         for layer in list(self.layers):
             lid = layer["id"]
+            self.compact_day_order(target_date=date.today(), layer_id=lid)
             try:
                 with layer_context(lid):
                     rows = load_active_notifications()
@@ -11260,32 +11494,31 @@ class SmartWorkManager(QMainWindow):
         if target is None or largest_overlap <= 0:
             return False
 
-        # 기존 순서(알림 버튼 가까운 순서)에서 드래그한 알림을 제거한 뒤,
+        # 기존 순서(화면 위→아래 순서)에서 드래그한 알림을 제거한 뒤,
         # 놓은 위치가 대상 알림의 위/아래 어느 쪽인지에 따라 앞이나 뒤에 삽입합니다.
-        current = self._order_notifications_for_layout([
+        visible_same_layer = [
             item for item in reversed(self.persistent_notifications)
             if item.isVisible() and getattr(item, "layer_id", ACTIVE_LAYER_ID) == layer_id
-        ])
-        ordered = [item for item in current if item is not toast]
-        if target not in ordered:
+        ]
+        current_top = self._order_notifications_top_to_bottom(visible_same_layer)
+        ordered_top = [item for item in current_top if item is not toast]
+        if target not in ordered_top:
             return False
-        target_index = ordered.index(target)
-        area = self._hub_area()
-        stack_up = True if area is None else self.toast_hub.geometry().center().y() > area.center().y()
+        target_index = ordered_top.index(target)
         dragged_y = toast.geometry().center().y()
         target_y = target.geometry().center().y()
-        insert_before = dragged_y > target_y if stack_up else dragged_y < target_y
+        insert_before = dragged_y < target_y
         insert_at = target_index if insert_before else target_index + 1
-        ordered.insert(insert_at, toast)
+        ordered_top.insert(insert_at, toast)
 
-        # 순서를 수동 지정했으므로 완료/미완료 상태 자동 정렬보다 사용자 순서를 우선합니다.
-        self._save_notification_order(layer_id, ordered)
-        # 업무 순서 번호가 있는 알림은 드래그로 바뀐 순서를 업무 순서 번호에도 반영합니다(단일 출처).
-        if self._apply_notification_order_to_tasks(ordered, layer_id):
+        # 순서를 수동 지정했으므로 저장 순서를 위→아래(높은 우선순위가 위) 기준으로 기록합니다.
+        self._save_notification_order(layer_id, ordered_top)
+        # 업무 순서 번호가 있는 미완료 알림은 드래그로 바뀐 위→아래 순서를 업무 순서 번호에도 반영합니다.
+        if self._apply_notification_order_to_tasks(ordered_top, layer_id):
             self.refresh_dashboard()
             self.refresh_daily_tasks()
             self.refresh_tasks()
-        for item in ordered:
+        for item in ordered_top:
             item.user_moved = False
             item._free_pos = None
             task_kind, task_id = item.task_key
@@ -11298,7 +11531,7 @@ class SmartWorkManager(QMainWindow):
         self.update_hub()
         log_error(
             f"알림 순서 변경: layer={layer_id}, "
-            f"order={[self._notification_order_key(item) for item in ordered]}"
+            f"order={[self._notification_order_key(item) for item in ordered_top]}"
         )
         return True
 
@@ -11321,7 +11554,9 @@ class SmartWorkManager(QMainWindow):
         다른 레이어의 알림이어도 그 레이어의 DB 에 반영합니다."""
         table = "daily_tasks" if task_kind == "daily" else "occurrences"
         now_text = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with layer_context(layer_id or current_layer_id()), db_session() as con:
+        lid = layer_id or current_layer_id()
+        uncompleted_ident = None
+        with layer_context(lid), db_session() as con:
             if task_kind != "daily":
                 # 반복 업무: '이번만 완료'는 이번 회차를 프로그램에서도 완료로 처리합니다(다음 주기엔 다시 알림).
                 if done:
@@ -11331,6 +11566,9 @@ class SmartWorkManager(QMainWindow):
                 else:
                     con.execute("UPDATE occurrences SET status='미완료', completed_at=NULL, "
                                 "notify_done=0, notify_done_at=NULL WHERE id=?", (task_id,))
+                    row = con.execute("SELECT task_id FROM occurrences WHERE id=?", (task_id,)).fetchone()
+                    if row is not None:
+                        uncompleted_ident = ("occurrence", int(row["task_id"]))
             elif done:
                 con.execute(
                     f"UPDATE {table} SET status='완료', completed_at=? WHERE id=?",
@@ -11341,6 +11579,8 @@ class SmartWorkManager(QMainWindow):
                     f"UPDATE {table} SET status='미완료', completed_at=NULL WHERE id=?",
                     (task_id,)
                 )
+                uncompleted_ident = ("daily", int(task_id))
+        self.compact_day_order(target_date=date.today(), layer_id=lid, uncompleted_ident=uncompleted_ident)
         log_error(f"알림창 상태 변경: kind={task_kind}, id={task_id}, 상태={'완료' if done else '미완료'}")
         self.refresh_after_status_change()  # 알림창·오늘의 업무는 즉시, 나머지 탭은 잠시 뒤에 갱신
 
@@ -11415,6 +11655,7 @@ class SmartWorkManager(QMainWindow):
         if answer != QMessageBox.Yes:
             return False
         complete_occurrence_permanently(occurrence_id)
+        self.compact_day_order(target_date=date.today())
         log_error(f"영구 완료: occurrence_id={occurrence_id}")
         self.last_reminder_minute = None
         self.refresh_after_status_change()
@@ -11480,7 +11721,8 @@ class SmartWorkManager(QMainWindow):
                 continue  # 이미 삭제된 위젯
             except Exception as exc:
                 log_error(f"알림창 상태 동기화 오류: {type(exc).__name__}: {exc}")
-        if resized or reordered:  # 문구 높이 또는 완료 상태가 바뀌면 다시 정렬
+        badge_changed = self._refresh_notification_order_numbers()
+        if resized or reordered or badge_changed:  # 문구 높이·완료 상태·우선순위 번호가 바뀌면 다시 정렬
             self.reposition_notifications()
         self.update_hub()
 
@@ -11643,27 +11885,54 @@ class SmartWorkManager(QMainWindow):
         except Exception:
             return None
 
+    def _order_notifications_top_to_bottom(self, toasts):
+        """알림창의 화면 위→아래 표시 순서를 정합니다 (높은 우선순위 1이 맨 위, 완료는 맨 아래)."""
+        if not toasts:
+            return []
+        layer_key = str(getattr(toasts[0], "layer_id", ACTIVE_LAYER_ID))
+        saved = self.notification_orders.get(layer_key)
+        return order_notifications_top_to_bottom(
+            toasts,
+            sort_lookup=self._toast_sort_number,
+            key_lookup=self._notification_order_key,
+            is_done_lookup=lambda t: t.current_status == PersistentNotification.STATUS_DONE,
+            saved_keys=saved,
+        )
+
     def _refresh_notification_order_numbers(self):
-        """보이는 레이어의 알림창마다 업무 순서 번호 배지를 맞춥니다(저장 번호가 없으면 알림 순서 자리 번호)."""
+        """보이는 레이어의 알림창마다 우선순위 번호 배지를 맞춥니다(완료 알림은 배지 숨김).
+
+        반환: 하나라도 배지 번호가 바뀌었으면 True.
+        """
+        changed = False
         try:
             layer_toasts = [t for t in reversed(self.persistent_notifications)
                             if getattr(t, "layer_id", ACTIVE_LAYER_ID) == ACTIVE_LAYER_ID]
-            ordered = self._order_notifications_for_layout(layer_toasts)
-            for idx, toast in enumerate(ordered):
-                num = self._toast_sort_number(toast)
-                if num is None:
-                    num = idx + 1
+            top_to_bottom = self._order_notifications_top_to_bottom(layer_toasts)
+            inc_idx = 0
+            for toast in top_to_bottom:
                 try:
-                    toast.set_order_number(num)
+                    if toast.current_status == PersistentNotification.STATUS_DONE:
+                        target_num = None
+                    else:
+                        inc_idx += 1
+                        num = self._toast_sort_number(toast)
+                        target_num = num if num is not None else inc_idx
+                    if toast.order_number != target_num:
+                        changed = True
+                    toast.set_order_number(target_num)
                 except RuntimeError:
                     continue
         except Exception as exc:
             log_error(f"알림 순서 번호 표시 오류: {type(exc).__name__}: {exc}")
+        return changed
 
-    def _apply_notification_order_to_tasks(self, ordered, layer_id):
-        """드래그로 바뀐 알림 순서를 업무 순서 번호(sort)에 반영합니다. 번호가 있는 알림만 대상."""
+    def _apply_notification_order_to_tasks(self, ordered_top, layer_id):
+        """드래그로 바뀐 위→아래 알림 순서를 미완료 업무의 순서 번호(sort)에 반영합니다."""
         numbered = []
-        for toast in ordered:
+        for toast in ordered_top:
+            if toast.current_status == PersistentNotification.STATUS_DONE:
+                continue
             num = self._toast_sort_number(toast)
             if num is not None:
                 numbered.append((toast, num))
@@ -11690,39 +11959,17 @@ class SmartWorkManager(QMainWindow):
         return changed
 
     def _order_notifications_for_layout(self, toasts):
-        """알림 표시 순서(알림 버튼에 가까운 순서)를 정합니다.
+        """알림 배치 순서(알림 버튼에 가까운 순서)를 정합니다.
 
-        1) 업무 순서 번호(sort)가 있는 알림은 그 번호 오름차순으로 먼저 놓습니다.
-        2) 번호가 없는 알림은 기존처럼 완료 알림을 뒤로 하고, 사용자가 알림을 직접 끌어 바꾼
-           저장 순서(notification_orders)가 있으면 그 순서를 따릅니다.
+        화면에서는 항상 높은 우선순위(1번)가 맨 위, 낮은 번호가 아래, 완료 알림이 맨 아래로 오도록
+        위→아래 순서를 구한 뒤, 위로 쌓는 경우(stack_up=True)에는 역순으로 변환해 돌려줍니다.
         """
         if not toasts:
             return []
         area = self._hub_area()
-        if area is None:
-            stack_up = True
-        else:
-            stack_up = self.toast_hub.geometry().center().y() > area.center().y()
-        if stack_up:
-            default_order = sorted(toasts, key=lambda t: t.current_status != PersistentNotification.STATUS_DONE)
-        else:
-            default_order = sorted(toasts, key=lambda t: t.current_status == PersistentNotification.STATUS_DONE)
-
-        sort_of = {id(t): self._toast_sort_number(t) for t in default_order}
-        numbered = [t for t in default_order if sort_of[id(t)] is not None]
-        rest = [t for t in default_order if sort_of[id(t)] is None]
-        numbered.sort(key=lambda t: sort_of[id(t)])
-        if not numbered:
-            layer_key = str(getattr(toasts[0], "layer_id", ACTIVE_LAYER_ID))
-            saved = self.notification_orders.get(layer_key)
-            if not isinstance(saved, list) or not saved:
-                return rest
-            rank = {str(key): index for index, key in enumerate(saved)}
-            existing = [item for item in rest if self._notification_order_key(item) in rank]
-            new_items = [item for item in rest if self._notification_order_key(item) not in rank]
-            existing.sort(key=lambda item: rank[self._notification_order_key(item)])
-            return new_items + existing
-        return numbered + rest
+        stack_up = True if area is None else self.toast_hub.geometry().center().y() > area.center().y()
+        top_to_bottom = self._order_notifications_top_to_bottom(toasts)
+        return list(reversed(top_to_bottom)) if stack_up else top_to_bottom
 
     def _layout_targets(self, toasts):
         """현재 배치 방식(한 줄 / 쌓기)에 맞는 [(알림창, 자리)] 를 입력 순서대로 돌려줍니다."""
