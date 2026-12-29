@@ -13,6 +13,7 @@ PrivilegesRequired=lowest
 CloseApplications=yes
 OutputDir=installer
 OutputBaseFilename=SmartWork_Setup
+SetupIconFile=SmartWork_icon.ico
 UninstallDisplayIcon={app}\SmartWork.exe
 Compression=lzma2
 SolidCompression=yes

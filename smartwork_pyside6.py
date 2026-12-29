@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.12"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.13"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
