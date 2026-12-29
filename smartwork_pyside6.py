@@ -56,7 +56,7 @@ except ImportError:
     sw_openclaw = None
 
 APP_NAME = "SmartWorkManager"
-APP_VERSION = "1.4.13"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
+APP_VERSION = "1.4.14"   # 새 버전을 배포할 때마다 이 숫자를 올립니다 (예: 1.0.1, 1.1.0)
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 DB_PATH = os.path.join(APP_DIR, "smartwork.db")
 ERROR_LOG_PATH = os.path.join(APP_DIR, "smartwork_error.log")
@@ -279,7 +279,7 @@ def layer_db_path(layer_id):
 
 def connect_db_at(path):
     """지정한 DB 파일에 연결합니다 (동기화 스레드처럼 전역 설정과 무관하게 쓸 때)."""
-    con = sqlite3.connect(path)
+    con = sqlite3.connect(path, timeout=15.0)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys=ON")
     return con
@@ -7256,6 +7256,7 @@ class SmartWorkManager(QMainWindow):
                 get_db_connector=lambda lid: (lambda _p=layer_db_path(lid): connect_db_at(_p)),
                 on_tasks_changed=self._on_openclaw_tasks_changed,
                 on_open_sync=lambda: self.go_page(PAGE_SYNC),
+                get_default_times=lambda lid: load_last_reminder_times(lid),
                 log=log_error,
                 stage_files_dir=STAGE_FILES_DIR,
                 parent=self.main_splitter,
@@ -7429,11 +7430,13 @@ class SmartWorkManager(QMainWindow):
         self._sync_login_box.setDirection(QBoxLayout.TopToBottom if want else QBoxLayout.LeftToRight)
 
     def _on_openclaw_tasks_changed(self, layer_id):
+        lid = layer_id or ACTIVE_LAYER_ID
+        self.compact_day_order(target_date=date.today(), layer_id=lid)
         if not layer_id or layer_id == ACTIVE_LAYER_ID:
             self.refresh_all()
         if layer_id:
             self.refresh_stage_toasts(layer_id)
-        self.check_reminders_now(layer_id=layer_id or ACTIVE_LAYER_ID, ensure=True)
+        self.check_reminders_now(layer_id=lid, ensure=True)
 
     def _build_sidebar(self):
         side = QFrame()

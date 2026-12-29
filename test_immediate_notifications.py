@@ -428,6 +428,35 @@ class ImmediateNotificationUITests(unittest.TestCase):
                 self._pump()
                 self.assertNotIn(("occurrence", rocc_id), [t.task_key for t in win.persistent_notifications])
                 self.assertEqual(win.toast_hub.count, 2)
+
+                # 7) AI 비서가 시간 미지정 오늘 계속 업무를 등록하면 레이어 기본 시각(08:30) 또는 현재 시각으로 반영되어 즉시 알림창 표시
+                import smartwork_openclaw as oc
+
+                for t in list(win.persistent_notifications):
+                    t.dismissed_by_user = True
+                    t.close()
+                self._pump()
+                with sw.db_session() as con:
+                    con.execute("DELETE FROM daily_tasks")
+                    con.execute("DELETE FROM active_notifications")
+                ai_now = datetime(now.year, now.month, now.day, 8, 41, 0)
+                resolved_hm = oc.resolve_proposal_due_time(
+                    {"type": "daily", "title": "업무 분장 작성", "due_date": today_text, "due_time": "", "time_explicit": False},
+                    due_date=today_text,
+                    ptype="daily",
+                    default_due_time="08:30",
+                    now=ai_now,
+                )
+                self.assertEqual(resolved_hm, "08:30")
+                with sw.db_session() as con:
+                    ai_daily_id = con.execute(
+                        """INSERT INTO daily_tasks(due_date, title, detail, category, due_time, reminder_interval, reminder_until, status, carry_over, created_at)
+                           VALUES(?, '업무 분장 작성', '', '기타 업무', ?, 0, '18:00', '미완료', 1, ?)""",
+                        (today_text, resolved_hm, ai_now.isoformat(timespec="seconds")),
+                    ).lastrowid
+                win.check_reminders_now(layer_id=sw.ACTIVE_LAYER_ID, now=ai_now, ensure=True)
+                self._pump()
+                self.assertIn(("daily", ai_daily_id), [t.task_key for t in win.persistent_notifications])
             finally:
                 if win is not None:
                     for t in list(win.persistent_notifications):

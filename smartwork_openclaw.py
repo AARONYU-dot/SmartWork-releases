@@ -11,6 +11,7 @@ import json
 import mimetypes
 import os
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -179,13 +180,27 @@ def fetch_remote_attachment(remote, url, filename="", timeout=30):
     return att
 
 
-def send_chat(remote, message, attachment_ids=None, layer_name="", timeout=DEFAULT_CHAT_TIMEOUT):
+def send_chat(
+    remote,
+    message,
+    attachment_ids=None,
+    layer_name="",
+    default_due_time="",
+    default_reminder_until="",
+    timeout=DEFAULT_CHAT_TIMEOUT,
+):
     """OpenClaw AI 채팅 API(/api/ai/chat)를 호출합니다."""
     body = {
         "message": str(message or "").strip(),
         "attachmentIds": [str(x) for x in (attachment_ids or []) if x],
         "layerName": str(layer_name or "").strip()[:60],
     }
+    clean_due = _hm_or_empty(default_due_time)
+    if clean_due:
+        body["defaultDueTime"] = clean_due
+    clean_until = _hm_or_empty(default_reminder_until)
+    if clean_until:
+        body["defaultReminderUntil"] = clean_until
     if not body["message"] and not body["attachmentIds"]:
         raise OpenClawError("메시지나 첨부파일을 입력해 주세요.")
     data = _json_request(remote, "POST", "/api/ai/chat", body, timeout=timeout)
@@ -207,14 +222,43 @@ def _safe_int(value, default):
         return default
 
 
-def _hm(value, default="09:00"):
+def _hm_or_empty(value):
     text = str(value or "").strip()
     if len(text) >= 5 and text[:2].isdigit() and text[2:3] == ":" and text[3:5].isdigit():
-        return text[:5]
-    return default
+        hh, mm = int(text[:2]), int(text[3:5])
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{hh:02d}:{mm:02d}"
+    return ""
 
 
-def execute_proposal(remote, proposal):
+def _hm(value, default="09:00"):
+    return _hm_or_empty(value) or default
+
+
+def resolve_proposal_due_time(proposal, due_date, ptype="daily", default_due_time="09:00", now=None):
+    """AI 제안 업무의 알림 시각을 결정합니다.
+    - 사용자가 명시한 시각(time_explicit=True 또는 유효한 HH:MM)은 그대로 존중합니다.
+    - 시간을 지정하지 않았으면 레이어 기본 알림 시각을 적용하고,
+      오늘 날짜의 당일/단계별 업무가 아직 미래 시각이면 로컬 현재 시각으로 맞춰 즉시 알림이 뜨도록 합니다."""
+    p = proposal or {}
+    now_dt = now or datetime.now()
+    today_ymd = now_dt.strftime("%Y-%m-%d")
+    now_hm = now_dt.strftime("%H:%M")
+    fallback = _hm(default_due_time, "09:00")
+    raw_hm = _hm_or_empty(p.get("due_time"))
+    time_explicit = p.get("time_explicit")
+
+    if time_explicit is False or not raw_hm:
+        resolved = fallback
+        if raw_hm and raw_hm < resolved:
+            resolved = raw_hm
+        if ptype in ("daily", "stage") and (due_date or today_ymd) == today_ymd and resolved > now_hm:
+            resolved = now_hm
+        return resolved
+    return raw_hm
+
+
+def execute_proposal(remote, proposal, default_due_time="09:00", default_reminder_until="18:00", now=None):
     """AI가 제안한 새 업무(daily / repeat / stage)를 서버에 등록합니다."""
     _ensure_remote_session(remote)
     p = proposal or {}
@@ -225,8 +269,12 @@ def execute_proposal(remote, proposal):
     if not title:
         raise OpenClawError("제목이 비어 있습니다.")
     category = str(p.get("category") or "").strip() or "기타 업무"
-    due_date = str(p.get("due_date") or "").strip() or _today_ymd()
-    due_time = _hm(p.get("due_time"), "09:00")
+    now_dt = now or datetime.now()
+    due_date = str(p.get("due_date") or "").strip() or now_dt.strftime("%Y-%m-%d")
+    due_time = resolve_proposal_due_time(
+        p, due_date=due_date, ptype=ptype, default_due_time=default_due_time, now=now_dt
+    )
+    reminder_until = _hm(default_reminder_until, "18:00")
     detail = str(p.get("detail") or "").strip()
     carry_over = bool(p.get("carry_over"))
     end_date = None if carry_over else (str(p.get("end_date") or "").strip() or None)
@@ -250,7 +298,7 @@ def execute_proposal(remote, proposal):
             "interval_days": interval_days,
             "due_time": due_time,
             "reminder_interval": 0,
-            "reminder_until": "18:00",
+            "reminder_until": reminder_until,
             "enabled": True,
             "end_date": None,
             "holiday_alert": False,
@@ -301,7 +349,7 @@ def execute_proposal(remote, proposal):
             "end_date": "",
             "due_time": due_time,
             "reminder_interval": 0,
-            "reminder_until": "18:00",
+            "reminder_until": reminder_until,
             "notify_enabled": True,
             "task_completed": False,
             "task_completed_at": None,
@@ -312,7 +360,7 @@ def execute_proposal(remote, proposal):
         return {
             "badge": "단계별 업무 등록 완료",
             "title": title,
-            "meta": f"{due_date} · {len(stages)}단계",
+            "meta": f"{due_date} {due_time} · {len(stages)}단계",
             "is_delete": False,
         }
 
@@ -327,7 +375,7 @@ def execute_proposal(remote, proposal):
         "category": category,
         "due_time": due_time,
         "reminder_interval": 0,
-        "reminder_until": "18:00",
+        "reminder_until": reminder_until,
         "status": "미완료",
         "completed_at": None,
         "deleted": False,
@@ -355,7 +403,7 @@ def execute_update(remote, update):
         raise OpenClawError("대상 업무 ID가 없습니다.")
     action = str(u.get("type") or "complete").strip().lower()
     due_date = str(u.get("due_date") or "").strip() or _today_ymd()
-    due_time = _hm(u.get("due_time"), "09:00")
+    explicit_time = _hm_or_empty(u.get("due_time"))
     now_iso = _now_utc_iso()
     title = str(u.get("title") or row_id).strip()
     kind_label = {"tasks": "반복 업무", "stage_tasks": "단계별 업무"}.get(kind, "당일 업무")
@@ -375,7 +423,9 @@ def execute_update(remote, update):
         elif action == "uncomplete":
             patch = {"status": "미완료", "completed_at": None}
         else:
-            patch = {"due_date": due_date, "due_time": due_time}
+            patch = {"due_date": due_date}
+            if explicit_time:
+                patch["due_time"] = explicit_time
             if u.get("carry_over"):
                 patch["carry_over"] = True
                 patch["end_date"] = None
@@ -386,7 +436,9 @@ def execute_update(remote, update):
         elif action == "uncomplete":
             patch = {"task_completed": False, "task_completed_at": None}
         else:
-            patch = {"due_date": due_date, "due_time": due_time}
+            patch = {"due_date": due_date}
+            if explicit_time:
+                patch["due_time"] = explicit_time
         patch_record(remote, "stage_tasks", row_id, patch)
     elif kind == "tasks":
         if action in ("complete", "uncomplete"):
@@ -400,19 +452,31 @@ def execute_update(remote, update):
                 }],
                 "task_id,due_date",
             )
-        else:
-            patch_record(remote, "tasks", row_id, {"due_time": due_time})
+        elif explicit_time:
+            patch_record(remote, "tasks", row_id, {"due_time": explicit_time})
 
     act_label = {"complete": "완료 처리", "uncomplete": "미완료 전환"}.get(action, "수정 완료")
+    meta = f"{due_date} {explicit_time}".strip()
     return {
         "badge": f"{kind_label} {act_label}",
         "title": title,
-        "meta": f"{due_date} {due_time}",
+        "meta": meta,
         "is_delete": False,
     }
 
 
-def run_openclaw_turn(remote, connect_db, message, attachment_ids=None, layer_name="", log=None, stage_files_dir=None):
+def run_openclaw_turn(
+    remote,
+    connect_db,
+    message,
+    attachment_ids=None,
+    layer_name="",
+    log=None,
+    stage_files_dir=None,
+    default_due_time="",
+    default_reminder_until="",
+    now=None,
+):
     """동기화 → OpenClaw 질의 → 제안/수정 자동 반영 → 재동기화까지 한 번에 수행합니다."""
     _ensure_remote_session(remote)
     sync_pulled = 0
@@ -429,7 +493,14 @@ def run_openclaw_turn(remote, connect_db, message, attachment_ids=None, layer_na
                 log(f"OpenClaw 사전 동기화 경고: {type(exc).__name__}: {exc}")
 
     # 2) OpenClaw 채팅 호출
-    resp = send_chat(remote, message, attachment_ids=attachment_ids, layer_name=layer_name)
+    resp = send_chat(
+        remote,
+        message,
+        attachment_ids=attachment_ids,
+        layer_name=layer_name,
+        default_due_time=default_due_time,
+        default_reminder_until=default_reminder_until,
+    )
     proposals = resp.get("proposals") or []
     updates = resp.get("updates") or []
 
@@ -438,7 +509,13 @@ def run_openclaw_turn(remote, connect_db, message, attachment_ids=None, layer_na
     any_applied = False
     for p in proposals:
         try:
-            info = execute_proposal(remote, p)
+            info = execute_proposal(
+                remote,
+                p,
+                default_due_time=default_due_time or "09:00",
+                default_reminder_until=default_reminder_until or "18:00",
+                now=now,
+            )
             any_applied = True
             action_results.append({"ok": True, "item_kind": "proposal", "raw_item": p, **info})
         except Exception as exc:
@@ -471,14 +548,21 @@ def run_openclaw_turn(remote, connect_db, message, attachment_ids=None, layer_na
                 "error": str(exc),
             })
 
-    # 4) 반영된 변경 사항을 로컬 SQLite로 즉시 내려받음
+    # 4) 반영된 변경 사항을 로컬 SQLite로 즉시 내려받음 (일시적 DB 잠금 시 1회 재시도)
+    post_sync_failed = False
     if any_applied and connect_db is not None:
-        try:
-            st2 = sw_sync.SyncEngine(connect_db, remote, log=log, stage_files_dir=stage_files_dir).sync()
-            sync_pulled += int(st2.get("pulled", 0))
-        except Exception as exc:
-            if log:
-                log(f"OpenClaw 사후 동기화 경고: {type(exc).__name__}: {exc}")
+        for attempt in range(2):
+            try:
+                st2 = sw_sync.SyncEngine(connect_db, remote, log=log, stage_files_dir=stage_files_dir).sync()
+                sync_pulled += int(st2.get("pulled", 0))
+                post_sync_failed = False
+                break
+            except Exception as exc:
+                post_sync_failed = True
+                if attempt == 0:
+                    time.sleep(0.15)
+                elif log:
+                    log(f"OpenClaw 사후 동기화 경고: {type(exc).__name__}: {exc}")
 
     return {
         "ok": True,
@@ -487,6 +571,7 @@ def run_openclaw_turn(remote, connect_db, message, attachment_ids=None, layer_na
         "actions": action_results,
         "any_applied": any_applied,
         "sync_pulled": sync_pulled,
+        "post_sync_failed": post_sync_failed,
     }
 
 
@@ -709,6 +794,7 @@ if _HAS_QT:
             get_db_connector,
             on_tasks_changed,
             on_open_sync,
+            get_default_times=None,
             log=None,
             stage_files_dir=None,
             parent=None,
@@ -719,6 +805,7 @@ if _HAS_QT:
             self._get_db_connector = get_db_connector
             self._on_tasks_changed = on_tasks_changed
             self._on_open_sync = on_open_sync
+            self._get_default_times = get_default_times
             self._log = log or (lambda _msg: None)
             self._stage_files_dir = stage_files_dir
 
@@ -1230,6 +1317,18 @@ if _HAS_QT:
             card.style().unpolish(card)
             card.style().polish(card)
 
+        def _resolve_layer_default_times(self, layer_id):
+            if callable(self._get_default_times):
+                try:
+                    info = self._get_default_times(layer_id) or {}
+                    return (
+                        _hm(info.get("due_time"), "09:00"),
+                        _hm(info.get("reminder_until"), "18:00"),
+                    )
+                except Exception:
+                    pass
+            return ("09:00", "18:00")
+
         def _retry_action(self, token):
             entry = self._retry_cards.get(token)
             if not entry:
@@ -1241,11 +1340,17 @@ if _HAS_QT:
                 return
             layer_id, _ = self._get_layer_info()
             connect_db = self._get_db_connector(layer_id)
+            default_due, default_until = self._resolve_layer_default_times(layer_id)
 
             def work():
                 try:
                     if item_kind == "proposal":
-                        info = execute_proposal(remote, raw_item)
+                        info = execute_proposal(
+                            remote,
+                            raw_item,
+                            default_due_time=default_due,
+                            default_reminder_until=default_until,
+                        )
                     else:
                         info = execute_update(remote, raw_item)
                     if connect_db is not None:
@@ -1497,6 +1602,7 @@ if _HAS_QT:
 
             layer_id, layer_name = self._get_layer_info()
             connect_db = self._get_db_connector(layer_id)
+            default_due, default_until = self._resolve_layer_default_times(layer_id)
             att_ids = [a["id"] for a in used_atts if a.get("id")]
 
             self._busy = True
@@ -1513,6 +1619,8 @@ if _HAS_QT:
                         layer_name=layer_name,
                         log=self._log,
                         stage_files_dir=self._stage_files_dir,
+                        default_due_time=default_due,
+                        default_reminder_until=default_until,
                     )
                     res["layer_id"] = layer_id
                 except sw_sync.SyncAuthError as exc:

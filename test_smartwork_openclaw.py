@@ -7,6 +7,7 @@ import sqlite3
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 
 import release as sw_release
 import smartwork_openclaw as oc
@@ -231,6 +232,95 @@ class OpenClawTests(unittest.TestCase):
         self.assertEqual(result["model"], "openclaw-test")
         self.assertEqual(len(result["actions"]), 2)
         self.assertTrue(all(a["ok"] for a in result["actions"]))
+
+    def test_resolve_proposal_due_time_and_default_times(self):
+        now = datetime(2026, 12, 30, 8, 41, 0)
+        # 1) 시간 미지정 + 레이어 기본 08:30 → 08:30 적용 (08:41 기준 즉시 알림 대상)
+        self.assertEqual(
+            oc.resolve_proposal_due_time(
+                {"due_time": "", "time_explicit": False},
+                due_date="2026-12-30",
+                ptype="daily",
+                default_due_time="08:30",
+                now=now,
+            ),
+            "08:30",
+        )
+        # 2) 시간 미지정 + 레이어 기본 09:00 + 오늘 당일업무 → 로컬 현재 시각 08:41로 보정해 즉시 알림
+        self.assertEqual(
+            oc.resolve_proposal_due_time(
+                {"due_time": "09:00", "time_explicit": False},
+                due_date="2026-12-30",
+                ptype="daily",
+                default_due_time="09:00",
+                now=now,
+            ),
+            "08:41",
+        )
+        # 3) 서버 시계가 PC보다 1분 빨라 08:42 로 내려와도 time_explicit=False 이면 로컬 08:41로 맞춤
+        self.assertEqual(
+            oc.resolve_proposal_due_time(
+                {"due_time": "08:42", "time_explicit": False},
+                due_date="2026-12-30",
+                ptype="daily",
+                default_due_time="09:00",
+                now=now,
+            ),
+            "08:41",
+        )
+        # 4) 내일 당일업무는 현재 시각으로 당기지 않고 기본 시각 유지
+        self.assertEqual(
+            oc.resolve_proposal_due_time(
+                {"due_time": "", "time_explicit": False},
+                due_date="2026-12-31",
+                ptype="daily",
+                default_due_time="08:30",
+                now=now,
+            ),
+            "08:30",
+        )
+        # 5) 명시적 미래 시각(time_explicit=True)은 그대로 유지
+        self.assertEqual(
+            oc.resolve_proposal_due_time(
+                {"due_time": "09:00", "time_explicit": True},
+                due_date="2026-12-30",
+                ptype="daily",
+                default_due_time="08:30",
+                now=now,
+            ),
+            "09:00",
+        )
+
+        # send_chat 이 defaultDueTime / defaultReminderUntil 을 전달하는지 확인
+        oc.send_chat(self.remote, "업무 등록", layer_name="회사", default_due_time="08:30", default_reminder_until="17:30")
+        sent_chat = json.loads(_FakeServerHandler.log_entries[-1][3].decode("utf-8"))
+        self.assertEqual(sent_chat["defaultDueTime"], "08:30")
+        self.assertEqual(sent_chat["defaultReminderUntil"], "17:30")
+
+        # execute_proposal 이 default_due_time / default_reminder_until 을 반영하는지 확인
+        oc.execute_proposal(
+            self.remote,
+            {"type": "daily", "title": "업무 분장 작성", "due_date": "2026-12-30", "due_time": "", "carry_over": True},
+            default_due_time="08:30",
+            default_reminder_until="17:30",
+            now=now,
+        )
+        posted = json.loads(_FakeServerHandler.log_entries[-1][3].decode("utf-8"))
+        row_data = posted["rows"][0]["data"]
+        self.assertEqual(row_data["due_time"], "08:30")
+        self.assertEqual(row_data["reminder_until"], "17:30")
+
+        # 날짜만 변경하는 reschedule 은 due_time 을 임의로 09:00 으로 덮어쓰지 않아야 함
+        oc.execute_update(self.remote, {
+            "type": "reschedule",
+            "kind": "daily_tasks",
+            "id": "d-99",
+            "title": "보고서",
+            "due_date": "2026-12-31",
+            "due_time": "",
+        })
+        patch_body = json.loads(_FakeServerHandler.log_entries[-1][3].decode("utf-8"))
+        self.assertEqual(patch_body["patch"], {"due_date": "2026-12-31"})
 
     def test_version_bump_helper(self):
         self.assertRegex(sw_release.read_version(), r"^\d+\.\d+\.\d+$")
